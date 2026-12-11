@@ -1,0 +1,1 @@
+mermaid 12.4.1 (npm, sha512 verified)

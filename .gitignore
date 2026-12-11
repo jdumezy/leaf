@@ -1,0 +1,11 @@
+.DS_Store
+/build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+target/
+.leaf-cache/
+.build/
+.swiftpm/
+Package.resolved
+/build.noindex/

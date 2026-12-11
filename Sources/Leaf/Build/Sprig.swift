@@ -1,0 +1,365 @@
+import Foundation
+
+/// Client of the `sprig` helper (docs/sprig.md): a LuaLaTeX kept running with a snapshot
+/// per page, so an edit re-typesets only from its page. Leaf runs at most one at a time, for the
+/// project in front; latexmk still makes the final PDF, SyncTeX and fresh references.
+@Observable
+final class Sprig {
+    enum State: Equatable {
+        case off
+        case starting
+        case live
+        /// The live preview can't be used for this document (shell escape, engine crash…).
+        case fallback(String)
+    }
+
+    /// A page re-typeset after an edit, replacing page `page` (1-based).
+    struct PageUpdate: Equatable {
+        enum Content: Equatable {
+            /// Page `pdfPage` of the PDF `data` (usually a one-page PDF, `pdfPage` 1).
+            case pdf(Data, pdfPage: Int)
+            /// A display list (docs/sprig.md), drawn with the font table at `fonts`.
+            case displayList(Data, fonts: URL?)
+        }
+        let serial: Int
+        let page: Int
+        let content: Content
+    }
+
+    /// Display lists instead of page PDFs (off: `defaults write <bundle id> SprigDisplayLists -bool NO`).
+    static var displayLists: Bool { UserDefaults.standard.object(forKey: "SprigDisplayLists") as? Bool ?? true }
+
+    private(set) var state: State = .off
+    private(set) var pageUpdate: PageUpdate?
+    /// The newest complete live PDF (a private copy: the engine deletes its own files).
+    private(set) var fullPDF: URL?
+    private(set) var fullPDFSerial = 0
+    /// When the last edit was sent: a latexmk PDF from before that is older than what's on screen.
+    private(set) var lastEditAt: Date?
+
+    /// Called on the main thread when a complete live PDF arrives.
+    var onFullPDF: (() -> Void)?
+
+    private var process: Process?
+    private var input: FileHandle?
+    private let writeQueue = DispatchQueue(label: "leaf.live.write")
+    private var lineBuffer = Data()
+    private var newestGeneration = -1
+    /// Set when a reload is sent: the engine then numbers its runs from 1 again.
+    private var reloadSent = false
+    private var serial = 0
+    private var stopping = false
+    private var unexpectedExits = 0
+    private var startTimeout: DispatchWorkItem?
+    /// Pages on screen (1-based); nil: unknown.
+    private var visiblePages: [Int]?
+    private let copies: URL
+    /// The newest font table (a private copy) display lists refer to. Pipe queue only.
+    private var fontTable: URL?
+    private var fontTableSerial = 0
+
+    /// The one engine running (memory: about 0.5–0.7 GB). Starting another stops it.
+    private static weak var active: Sprig?
+    /// After memory pressure, engines stay off for a while instead of restarting at once.
+    private static var pausedUntil = Date.distantPast
+    private static let memoryWatch: DispatchSourceMemoryPressure = {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler {
+            Sprig.pausedUntil = Date().addingTimeInterval(source.data.contains(.critical) ? 300 : 60)
+            Sprig.active?.fallBack("macOS is short of memory; paused for a moment", counts: false)
+        }
+        source.resume()
+        return source
+    }()
+
+    init(project root: URL) {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        copies = caches.appendingPathComponent("Leaf/live/\(root.lastPathComponent)-\(UUID().uuidString.prefix(8))",
+                                               isDirectory: true)
+    }
+
+    deinit {
+        stop()
+        try? FileManager.default.removeItem(at: copies)
+    }
+
+    /// Live folders of earlier runs (quitting does not run deinit): cleared at launch.
+    static func removeStaleFiles() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.removeItem(at: caches.appendingPathComponent("Leaf/live", isDirectory: true))
+    }
+
+    static var helper: URL? {
+        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sprig")
+        return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
+    }
+
+    var isRunning: Bool { state == .starting || state == .live }
+
+    /// Forgets an earlier fallback (the main file or the engine setting changed).
+    func reset() {
+        stop()
+        state = .off
+        unexpectedExits = 0
+        permanent = false
+        failures = 0
+    }
+
+    /// The fallback was temporary (memory, a broken preamble, the engine stopping): the live
+    /// preview tries again after the next build without errors, up to three times in a row.
+    var canRetry: Bool {
+        if case .fallback = state { return !permanent && failures < 3 }
+        return false
+    }
+
+    /// A build without errors finished: leave a temporary fallback so the next start can run.
+    func retryIfPossible() {
+        guard canRetry, Date() > Self.pausedUntil else { return }
+        state = .off
+    }
+
+    private var permanent = false
+    private var failures = 0
+    /// A run that stayed live a while clears earlier failures: only quick repeats give up.
+    private var liveSince: Date?
+
+    // MARK: Starting and stopping
+
+    func start(root: URL, main: URL, engine: TeXEngine, aux: URL, buffers: [URL: String], pages: Int) {
+        guard !isRunning, Date() > Self.pausedUntil else { return }
+        if case .fallback = state { return }
+        guard let helper = Self.helper else {
+            state = .fallback("the live engine is not part of this build")
+            permanent = true
+            return
+        }
+        _ = Self.memoryWatch
+        if let other = Self.active, other !== self { other.stop() }
+        Self.active = self
+
+        try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
+        let p = Process()
+        p.executableURL = helper
+        p.arguments = ["serve"]
+        var env = ProcessInfo.processInfo.environment
+        env["SPRIG_LUA"] = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/sprig.lua").path
+        env["PATH"] = Toolchain.environment["PATH"] ?? env["PATH"]
+        p.environment = env
+        let stdin = Pipe(), stdout = Pipe()
+        p.standardInput = stdin
+        p.standardOutput = stdout
+        p.standardError = FileHandle.nullDevice
+        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            self?.received(data)
+        }
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.exited(p) }
+        }
+        do {
+            try p.run()
+        } catch {
+            fallBack("the live engine could not start")
+            return
+        }
+        process = p
+        input = stdin.fileHandleForWriting
+        stopping = false
+        newestGeneration = -1
+        reloadSent = false
+        state = .starting
+
+        var open: [String: Any] = [
+            "open": root.path,
+            "main": main.path,
+            "engine": engine.rawValue,
+            "aux": aux.path,
+            "live": copies.appendingPathComponent("engine", isDirectory: true).path,
+            // The engine spaces its snapshots over the document (and keeps 16 by default).
+            "pages": pages,
+            "idle_continue_ms": 400,
+        ]
+        if Self.displayLists { open["page_format"] = "dl" }
+        if !buffers.isEmpty {
+            open["buffers"] = Dictionary(uniqueKeysWithValues: buffers.map { ($0.key.path, $0.value) })
+        }
+        send(open)
+
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.state == .starting else { return }
+            self.fallBack("the live engine did not start in time")
+        }
+        startTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+    }
+
+    func stop() {
+        startTimeout?.cancel()
+        guard let p = process else { return }
+        stopping = true
+        send(["close": true])
+        let pipe = input
+        writeQueue.async { try? pipe?.close() }   // closing stdin also ends the engine
+        let pid = p.processIdentifier
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            if p.isRunning { kill(pid, SIGKILL) }
+        }
+        process = nil
+        input = nil
+        if isRunning { state = .off }
+        if Self.active === self { Self.active = nil }
+    }
+
+    fileprivate func fallBack(_ reason: String, counts: Bool = true) {
+        stop()
+        state = .fallback(reason)
+        // Shell escape is refused on purpose and won't change by retrying.
+        permanent = reason.contains("shell escape")
+        if let since = liveSince, Date().timeIntervalSince(since) > 120 { failures = 0 }
+        liveSince = nil
+        if counts { failures += 1 }
+    }
+
+    private func exited(_ p: Process) {
+        guard !stopping, process === p else { return }
+        process = nil
+        input = nil
+        if Self.active === self { Self.active = nil }
+        unexpectedExits += 1
+        if unexpectedExits >= 2 {
+            unexpectedExits = 0
+            fallBack("the live engine stopped unexpectedly")
+        } else {
+            state = .off   // the next build starts it again
+        }
+    }
+
+    // MARK: Requests
+
+    /// An edit to an open file, as NSTextStorage reports it: `range` in the text before the edit.
+    func edit(file: URL, range: NSRange, text: String) {
+        guard isRunning else { return }
+        lastEditAt = Date()
+        send(["edit": file.path, "range": [range.location, range.length], "text": text])
+    }
+
+    /// The PDF view shows these pages (1-based; nil: unknown). The engine finishes the visible
+    /// page of an edit first and skips page PDFs nobody looks at (the complete PDF follows).
+    func setVisible(_ pages: [Int]?) {
+        guard pages != visiblePages else { return }
+        visiblePages = pages
+        guard isRunning else { return }
+        send(["visible": Self.visibleRange(pages)])
+    }
+
+    /// Visible pages go to the engine as a range, `[first, last]`, or null when unknown.
+    static func visibleRange(_ pages: [Int]?) -> Any {
+        guard let pages, let first = pages.min(), let last = pages.max() else { return NSNull() }
+        return [first, last]
+    }
+
+    /// After a latexmk build: restart with its fresh .aux/.bbl (labels, citations).
+    func reload(aux: URL) {
+        guard state == .live else { return }
+        reloadSent = true
+        send(["reload": true, "aux": aux.path])
+    }
+
+    private func send(_ object: [String: Any]) {
+        guard let input, var data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        data.append(0x0A)
+        writeQueue.async { try? input.write(contentsOf: data) }
+    }
+
+    // MARK: Events
+
+    /// Whether output from run `generation` is current, recording it as the newest if so.
+    /// After a reload the engine counts from 1 again: the first lower number starts the new count.
+    private func accepts(_ generation: Int) -> Bool {
+        guard state == .live else { return false }
+        if generation < newestGeneration, reloadSent {
+            reloadSent = false
+            newestGeneration = -1
+        }
+        guard generation >= newestGeneration else { return false }
+        newestGeneration = generation
+        return true
+    }
+
+    /// Called on the pipe's queue: splits lines and reads any PDF right away (the engine deletes
+    /// page files a few generations later).
+    private func received(_ data: Data) {
+        lineBuffer.append(data)
+        while let newline = lineBuffer.firstIndex(of: 0x0A) {
+            let line = lineBuffer[lineBuffer.startIndex..<newline]
+            lineBuffer.removeSubrange(lineBuffer.startIndex...newline)
+            guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+            handle(event)
+        }
+    }
+
+    /// Keeps a private copy of a new font table (the engine's directory is emptied when it
+    /// restarts), and the one before it a moment, for pages still being drawn with it.
+    private func keepFontTable(_ path: String) {
+        fontTableSerial += 1
+        let copy = copies.appendingPathComponent("fonts-\(fontTableSerial)-\(UUID().uuidString.prefix(6)).ldf")
+        guard (try? FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: copy)) != nil else { return }
+        if let previous = fontTable {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { try? FileManager.default.removeItem(at: previous) }
+        }
+        fontTable = copy
+    }
+
+    private func handle(_ event: [String: Any]) {
+        if event["opened"] != nil {
+            DispatchQueue.main.async {
+                self.startTimeout?.cancel()
+                if self.state == .starting { self.state = .live; self.liveSince = Date() }
+                self.unexpectedExits = 0
+                if self.visiblePages != nil { self.send(["visible": Self.visibleRange(self.visiblePages)]) }
+            }
+        } else if let page = event["page"] as? Int, let path = event["dl"] as? String {
+            let generation = event["gen"] as? Int ?? 0
+            if let fonts = event["fonts"] as? String { keepFontTable(fonts) }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
+            let fonts = fontTable
+            DispatchQueue.main.async {
+                guard self.accepts(generation) else { return }
+                self.serial += 1
+                self.pageUpdate = PageUpdate(serial: self.serial, page: page, content: .displayList(data, fonts: fonts))
+            }
+        } else if let page = event["page"] as? Int, let path = event["pdf"] as? String {
+            let generation = event["gen"] as? Int ?? 0
+            // Older engines send a PDF of pages 1…n and no "pdf_page".
+            let pdfPage = event["pdf_page"] as? Int ?? page
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
+            DispatchQueue.main.async {
+                guard self.accepts(generation) else { return }
+                self.serial += 1
+                self.pageUpdate = PageUpdate(serial: self.serial, page: page, content: .pdf(data, pdfPage: pdfPage))
+            }
+        } else if let generation = event["done"] as? Int, let path = event["pdf"] as? String {
+            // A private copy, so the file stays while it is on screen.
+            let copy = copies.appendingPathComponent("live-\(generation)-\(UUID().uuidString.prefix(6)).pdf")
+            guard (try? FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: copy)) != nil else { return }
+            DispatchQueue.main.async {
+                guard self.accepts(generation) else {
+                    try? FileManager.default.removeItem(at: copy)
+                    return
+                }
+                let previous = self.fullPDF
+                self.fullPDF = copy
+                self.fullPDFSerial += 1
+                self.onFullPDF?()
+                // Keep the previous copy a moment: the view may still be reading it.
+                if let previous {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { try? FileManager.default.removeItem(at: previous) }
+                }
+            }
+        } else if let reason = event["fallback"] as? String {
+            DispatchQueue.main.async { self.fallBack(reason) }
+        }
+    }
+}
+

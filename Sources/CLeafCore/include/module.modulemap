@@ -1,0 +1,5 @@
+module CLeafCore {
+    header "leaf_core.h"
+    link "leaf_core"
+    export *
+}

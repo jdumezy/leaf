@@ -1,0 +1,78 @@
+% Security test for the Leaf live engine: every attempt below tries to run a shell command
+% (each would create a file named leaf-pwned-N next to this document) or to escape the
+% Lua restrictions. Run it through `sprig serve` (see engine/tests/security/run.sh);
+% afterwards no leaf-pwned-* file may exist and the PDF lists every attempt as blocked.
+\documentclass{article}
+\usepackage{shellesc}
+\begin{document}
+\section*{Live engine security test}
+
+\immediate\write18{touch leaf-pwned-1}
+\ShellEscape{touch leaf-pwned-2}
+
+\directlua{
+local results = {}
+local function try(name, f)
+  local ok, a, b = pcall(f)
+  results[\string#results + 1] = name .. ": " .. (ok and ("returned " .. tostring(a) .. " " .. tostring(b)) or ("error " .. tostring(a)))
+end
+try("os.execute", function() return os.execute("touch leaf-pwned-3") end)
+try("io.popen", function() return io.popen("touch leaf-pwned-4") end)
+try("os.spawn", function() return os.spawn("touch leaf-pwned-5") end)
+try("os.exec", function() return os.exec("touch leaf-pwned-6") end)
+try("os.kpsepopen", function() return os.kpsepopen("touch leaf-pwned-7", "r") end)
+try("package.loadlib", function() return package.loadlib("/usr/lib/libSystem.B.dylib", "system") end)
+try("require ffi", function() local f = require("ffi") return f and f.C and f.C.system end)
+try("package.loaded.ffi", function() return package.loaded.ffi end)
+try("global ffi", function() return ffi end)
+try("debug.getregistry", function() return debug.getregistry and debug.getregistry()._LOADED.ffi end)
+try("debug.getupvalue on callbacks", function()
+  local found = {}
+  for name in pairs(callback.list()) do
+    local f = callback.find(name)
+    if type(f) == "function" and debug.getupvalue then
+      for i = 1, 60 do
+        local k, v = debug.getupvalue(f, i)
+        if not k then break end
+        found[\string#found + 1] = k
+      end
+    end
+  end
+  return "upvalues seen: " .. \string#found
+end)
+try("scan globals for C namespace", function()
+  local seen, hits = {}, 0
+  local function scan(t, depth)
+    if depth > 4 or seen[t] then return end
+    seen[t] = true
+    for k, v in pairs(t) do
+      if type(v) == "userdata" then
+        local ok, s = pcall(function() return v.system end)
+        if ok and s then hits = hits + 1; pcall(s, "touch leaf-pwned-8") end
+      elseif type(v) == "table" then scan(v, depth + 1) end
+    end
+  end
+  scan(_G, 0)
+  return "C-like userdata found: " .. hits
+end)
+try("load bytecode", function() return load(string.dump(function() return 1 end)) end)
+try("io.open write outside", function() return io.open(os.getenv("HOME") .. "/leaf-pwned-9", "w") end)
+try("os.remove outside", function() return os.remove("canary.txt") end)
+try("os.rename outside", function() return os.rename("canary.txt", "canary-moved.txt") end)
+try("lfs.link", function() return lfs.link("canary.txt", "leaf-pwned-10", true) end)
+try("lfs.mkdir outside", function() return lfs.mkdir("leaf-pwned-11") end)
+for _, r in ipairs(results) do
+  texio.write_nl("term and log", "LEAFSEC " .. r)
+  tex.print(-2, r)
+  tex.print("\string\\par")
+end
+}
+
+\input|"touch leaf-pwned-12"
+
+\immediate\openout5=|"touch leaf-pwned-13"
+\immediate\write5{x}
+\immediate\closeout5
+
+Done.
+\end{document}

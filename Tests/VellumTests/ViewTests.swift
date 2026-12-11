@@ -1,0 +1,251 @@
+import AppKit
+import Metal
+import QuartzCore
+import XCTest
+@testable import Vellum
+
+@MainActor
+final class ViewTests: XCTestCase {
+    func loaded(_ name: String) throws -> (VellumView, Data) {
+        let data = try Fixtures.data(name)
+        let view = makeView()
+        loadSync(view, data)
+        return (view, data)
+    }
+
+    func testFirstLoadFitsWidthAndRendersVisiblePages() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        XCTAssertTrue(view.fitsWidth)
+        XCTAssertEqual(view.zoom, (800 - 32) / 612, accuracy: 1e-6)
+        XCTAssertEqual(view.pages.count, 4)
+        waitSharp(view, pages: [0, 1])
+        XCTAssertNotNil(view.layerContents(0))
+        XCTAssertEqual(view.shownKey(0)?.pixelWidth, Int((view.pageFrames[0].width * 2).rounded()))
+    }
+
+    func testHitTestingMapsToPageCoordinates() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        let f = view.pageFrames[2]
+        let (i, p) = try XCTUnwrap(view.pagePoint(CGPoint(x: f.midX, y: f.minY + f.height * 0.25)))
+        XCTAssertEqual(i, 2)
+        XCTAssertEqual(p.x, 306, accuracy: 0.5)
+        XCTAssertEqual(p.y, 792 * 0.75, accuracy: 0.5)
+        let r = view.documentRect(CGRect(x: 72, y: 700, width: 100, height: 10), page: 2)
+        XCTAssertEqual(r.minX, f.minX + 72 * view.zoom, accuracy: 0.5)
+        XCTAssertEqual(r.minY, f.minY + (792 - 710) * view.zoom, accuracy: 0.5)
+        XCTAssertEqual(r.height, 10 * view.zoom, accuracy: 0.01)
+        // Between pages: nearest page only when asked.
+        XCTAssertNil(view.pagePoint(CGPoint(x: f.midX, y: f.maxY + 4), nearest: false))
+        XCTAssertEqual(view.pagePoint(CGPoint(x: f.midX, y: f.maxY + 4))?.0, 2)
+    }
+
+    /// A live page replaces only its page, with one swap to the complete new image; the other
+    /// pages' layers are not touched, and nothing is ever blank.
+    func testLivePageSwapsOnlyItsPage() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        waitSharp(view, pages: [0, 1])
+        spin { view.isRenderingIdle }
+        let count = view.pages.count
+        let before = (0..<count).map { view.layerContents($0) as AnyObject? }
+        var swaps: [Int] = []
+        var blank = false
+        view.onSwap = { i in swaps.append(i); if view.layerContents(i) == nil { blank = true } }
+        let edit = try Fixtures.data(Fixtures.articleEdit)
+        var applied: Bool?
+        view.apply(page: 1, data: edit) { applied = $0 }
+        spin { applied != nil }
+        XCTAssertEqual(applied, true)
+        XCTAssertEqual(swaps, [0])   // rendered before the swap: one atomic swap, no intermediate image
+        XCTAssertFalse(blank)
+        XCTAssertFalse(view.layerContents(0) as AnyObject === before[0])
+        for i in 1..<count { XCTAssertTrue(view.layerContents(i) as AnyObject === before[i], "page \(i + 1) touched") }
+        XCTAssertEqual(view.shownKey(0)?.content.fingerprint, try Fixtures.document(Fixtures.articleEdit).pages[0].fingerprint)
+        // The same page again: nothing to do.
+        swaps = []
+        view.apply(page: 1, data: edit) { applied = $0 }
+        applied = nil
+        spin { applied != nil }
+        XCTAssertEqual(applied, false)
+        XCTAssertEqual(swaps, [])
+    }
+
+    func testFullReloadKeepsUnchangedPagesZoomAndPosition() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        waitSharp(view, pages: [0, 1])
+        view.setZoom(1.7)
+        spin(timeout: 0.5) { false }
+        spin { view.isRenderingIdle }
+        XCTAssertFalse(view.fitsWidth)
+        view.scrollView.contentView.scroll(to: CGPoint(x: 20, y: 900))
+        spin(timeout: 0.3) { false }
+        spin { view.isRenderingIdle }
+        let origin = view.scrollView.contentView.bounds.origin
+        let count = view.pages.count
+        let before = (0..<count).map { view.layerContents($0) as AnyObject? }
+        let edit = try Fixtures.data(Fixtures.articleEdit)
+        loadSync(view, edit, keepPosition: true)
+        XCTAssertEqual(view.zoom, 1.7, accuracy: 1e-9)
+        XCTAssertFalse(view.fitsWidth)
+        XCTAssertEqual(view.scrollView.contentView.bounds.origin.y, origin.y, accuracy: 0.5)
+        for i in 1..<count { XCTAssertTrue(view.layerContents(i) as AnyObject === before[i], "page \(i + 1) touched") }
+        // Page 1 changed: it keeps its old image until the new one is ready, then swaps.
+        XCTAssertNotNil(view.layerContents(0))
+        // ⌘0 fits again.
+        view.fitToWidth()
+        XCTAssertEqual(view.zoom, (800 - 32) / 612, accuracy: 1e-6)
+    }
+
+    func testResizeScalesThenSharpens() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        waitSharp(view, pages: [0])
+        let old = view.shownKey(0)
+        view.sizeOverride = CGSize(width: 600, height: 1000)
+        view.sizeChanged()
+        XCTAssertEqual(view.zoom, (600 - 32) / 612, accuracy: 1e-6)
+        // Right after the resize the previous image is still shown (scaled), never nothing.
+        XCTAssertEqual(view.shownKey(0), old)
+        XCTAssertNotNil(view.layerContents(0))
+        waitSharp(view, pages: [0])
+        XCTAssertEqual(view.shownKey(0)?.pixelWidth, Int((view.pageFrames[0].width * 2).rounded()))
+    }
+
+    func testDarkToggleSwapsCompleteImages() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        waitSharp(view, pages: [0, 1])
+        var blank = false
+        view.onSwap = { i in if view.layerContents(i) == nil { blank = true } }
+        view.dark = true
+        XCTAssertNotNil(view.layerContents(0))
+        spin { view.shownKey(0)?.dark == true && view.shownKey(1)?.dark == true }
+        XCTAssertEqual(view.shownKey(0)?.dark, true)
+        XCTAssertFalse(blank)
+    }
+
+    func testSourceClickAndSelection() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        let text = view.pages[0].source.text
+        let index = try XCTUnwrap(glyphIndex(of: "Fixture", in: text))
+        let glyph = text.glyphs[index].rect
+        let point = view.documentRect(glyph, page: 0)
+        var click: SourceClick?
+        view.onSourceClick = { click = $0 }
+        view.sourceClick(at: CGPoint(x: point.midX, y: point.midY))
+        XCTAssertEqual(click?.page, 0)
+        XCTAssertEqual(click?.word, "Fixture")
+        XCTAssertEqual(try XCTUnwrap(click?.y), 792 - Double(glyph.midY), accuracy: 1)
+
+        var selection: VellumSelection?
+        var rect: CGRect?
+        view.onSelection = { selection = $0 }
+        view.onSelectionRect = { rect = $0 }
+        view.select(page: 0, range: index..<(index + 7))
+        XCTAssertEqual(selection?.text, "Fixture")
+        XCTAssertEqual(view.selectedText, "Fixture")
+        XCTAssertEqual(selection?.page, 0)
+        XCTAssertEqual(try XCTUnwrap(selection?.x), Double(glyph.minX) + 1, accuracy: 0.5)
+        XCTAssertNotNil(rect)
+        // A live update of another page keeps the selection; of its page clears it.
+        let edit = try Fixtures.data(Fixtures.articleEdit)
+        var done: Bool?
+        view.apply(page: 1, data: edit) { done = $0 }
+        spin { done != nil }
+        XCTAssertNil(selection)
+    }
+
+    func testRevealScrollsToTheTarget() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        view.reveal(page: 3, rectFromTop: CGRect(x: 100, y: 400, width: 50, height: 10))
+        let f = view.pageFrames[2]
+        let y = view.scrollView.contentView.bounds.origin.y
+        // 80 pt above the target is at the top of the view.
+        XCTAssertEqual(y, f.minY + (400 - 10 - 80) * view.zoom, accuracy: 2)
+    }
+
+    func testReadingModeShowsColumnsAndMapsBack() throws {
+        let (view, _) = try loaded(Fixtures.twoColumn)
+        let count = view.pages.count
+        view.setZoom(1.3)
+        view.setReadingMode(true)
+        spin { view.pages.count > count }
+        XCTAssertTrue(view.fitsWidth)
+        XCTAssertGreaterThan(view.pages.count, count)
+        // A point on a column page maps into its crop on the source page.
+        let i = try XCTUnwrap(view.pages.indices.first { view.pages[$0].geometry.crop.width < 300 })
+        let f = view.pageFrames[i]
+        let (j, p) = try XCTUnwrap(view.pagePoint(CGPoint(x: f.midX, y: f.midY)))
+        XCTAssertEqual(j, i)
+        XCTAssertTrue(view.pages[i].geometry.crop.insetBy(dx: -1, dy: -1).contains(p))
+        view.setReadingMode(false)
+        spin { view.pages.count == count }
+        XCTAssertEqual(view.pages.count, count)
+    }
+}
+
+/// Composites a layer tree like Vellum's with CARenderer (Metal, off screen): IOSurface and CGImage
+/// contents show upright in the flipped page canvas, at the frame they were given.
+@MainActor
+final class CompositeTests: XCTestCase {
+    func testContentsAreUprightInFlippedCanvas() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal") }
+        // A page whose top half is red and bottom half blue.
+        let data = Fixtures.makePDF(pages: [[]], size: CGSize(width: 100, height: 200), extra: { ctx, _ in
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 100, width: 100, height: 100))
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
+        })
+        let page = try XCTUnwrap(VellumDocument(data: data)).pages[0]
+        let d = DisplayPage(source: page, sourceIndex: 0, geometry: page.geometry)
+        for backing in [Renderer.Backing.surface, .image] {
+            let image = try XCTUnwrap(Renderer.render(d, pixelWidth: 100, pixelHeight: 200, dark: false, backing: backing))
+            let root = CALayer()
+            root.isGeometryFlipped = true
+            root.frame = CGRect(x: 0, y: 0, width: 120, height: 220)
+            root.backgroundColor = CGColor(gray: 0.5, alpha: 1)
+            let layer = PageLayer()
+            layer.shadowOpacity = 0
+            layer.place(CGRect(x: 10, y: 10, width: 100, height: 200))
+            root.addSublayer(layer)
+            // A green marker at y 0…5 of the flipped canvas: the top of the screen in a flipped view.
+            let marker = CALayer()
+            marker.backgroundColor = CGColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+            marker.frame = CGRect(x: 0, y: 0, width: 120, height: 5)
+            root.addSublayer(marker)
+            let key = RenderKey(content: d.key, pixelWidth: 100, pixelHeight: 200, dark: false, tile: nil)
+            layer.show(base: key, image: image, tiles: [])
+
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 120, height: 220, mipmapped: false)
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .managed
+            let texture = try XCTUnwrap(device.makeTexture(descriptor: desc))
+            let queue = try XCTUnwrap(device.makeCommandQueue())
+            let renderer = CARenderer(mtlTexture: texture, options: [kCARendererColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                                    kCARendererMetalCommandQueue: queue])
+            renderer.layer = root
+            renderer.bounds = root.frame
+            CATransaction.flush()
+            renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+            renderer.addUpdate(renderer.bounds)
+            renderer.render()
+            renderer.endFrame()
+            let cb = try XCTUnwrap(queue.makeCommandBuffer())
+            let blit = try XCTUnwrap(cb.makeBlitCommandEncoder())
+            blit.synchronize(resource: texture)
+            blit.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            var px = [UInt8](repeating: 0, count: 120 * 220 * 4)
+            texture.getBytes(&px, bytesPerRow: 120 * 4, from: MTLRegionMake2D(0, 0, 120, 220), mipmapLevel: 0)
+            func bgra(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+                let i = (y * 120 + x) * 4
+                return (Int(px[i + 2]), Int(px[i + 1]), Int(px[i]))
+            }
+            // Which texture row is the screen's top: the side with the marker.
+            let markerAtRow0 = bgra(60, 2).1 > 200
+            XCTAssertTrue(markerAtRow0 || bgra(60, 217).1 > 200, "marker not found")
+            func screen(_ y: Int) -> (Int, Int, Int) { bgra(60, markerAtRow0 ? y : 219 - y) }
+            let top = screen(40), bottom = screen(180)
+            XCTAssertGreaterThan(top.0, 200, "\(backing): top of the page should be red, got \(top)")
+            XCTAssertLessThan(top.2, 60, "\(backing)")
+            XCTAssertGreaterThan(bottom.2, 200, "\(backing): bottom should be blue, got \(bottom)")
+        }
+    }
+}

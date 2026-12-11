@@ -1,0 +1,11 @@
+% Read with \input from main.tex: edits here must reach the live preview too.
+\newpage
+\section{Details}\label{sec:details}
+This part lives in its own file and starts on the second page of the document.
+An edit in this file invalidates only the snapshots that had already read its lines.
+The page that shows the edit is typeset again and sent to the viewer on its own.
+
+\begin{itemize}
+  \item The first item of a short list with a few words in it.
+  \item The second item refers back to Section~\ref{sec:background}.
+\end{itemize}

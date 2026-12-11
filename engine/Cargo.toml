@@ -1,0 +1,15 @@
+[package]
+name = "sprig"
+version = "0.1.0"
+edition = "2024"
+description = "Sprig: host for the LuaLaTeX engine behind Leaf's live preview (page snapshots via fork). std only."
+
+[[bin]]
+name = "sprig"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+panic = "abort"

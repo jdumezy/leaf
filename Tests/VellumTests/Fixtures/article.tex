@@ -1,0 +1,107 @@
+% Vellum test fixture: a one-column article set with pdfLaTeX, so text and math are
+% Computer Modern Type 1 fonts with built-in encodings (no ToUnicode), with ligatures,
+% coloured internal links and one external link.
+% article-edit.tex changes one word on page 1; article-lua.tex sets the same with LuaLaTeX.
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[colorlinks]{hyperref}
+
+% The word article-edit.tex replaces. Both spellings appear in the body text as well, so the
+% embedded font subsets (and their names) are the same in both documents.
+\providecommand\changedword{quick}
+
+\newcommand\paraA{%
+  A page viewer for a typesetting system sees the same document many times a minute. Each
+  version differs from the last by a word or two, so the viewer should notice which pages
+  changed and redraw only those, keeping every other page on screen exactly as it was. A
+  quick check of each page against its previous version makes that cheap, and a swift
+  redraw of the changed one makes it feel immediate.}
+\newcommand\paraB{%
+  Efficient drawing starts with fonts. The office sets its reports in a traditional face
+  whose ligatures join the letters of words such as affine, efficient, fluffy and baffled;
+  a viewer that copies text has to split those joined glyphs back into the letters they
+  stand for, or searching for a word would quietly fail.}
+\newcommand\paraC{%
+  Mathematics brings its own fonts: italic letters, symbols and the large operators that
+  grow with the formula around them. Inline formulas such as $x^2 + y^2 \leqslant r^2$ or
+  $\alpha \in \mathbb{R}$ sit on the baseline of the text, while displayed formulas take a
+  line of their own and are centred on the page.}
+\newcommand\paraD{%
+  Columns, margins and blank pages decide how a page is read on a narrow screen. A reader
+  in a hurry wants the text block to fill the width of the window, without zooming by hand
+  and without scrolling sideways to find the end of a line.}
+
+\title{A Fixture Article for Vellum}
+\author{Vellum Tests}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This short document is a test fixture: it has several pages of plain text, formulas in
+display and inline style, ligatures in words like efficient and office, and links to other
+pages, as in Section~\ref{sec:fonts}. Its abstract ends with a \changedword{} word.
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+\paraA
+
+\paraB
+
+\paraC
+\begin{equation}
+  \int_0^1 \frac{\sqrt{1 + t^2}}{\sum_{k=1}^{n} k\,t^k}\,dt \;\ne\; \prod_{j=1}^{m} \bigl(1 - \epsilon_j\bigr).
+\end{equation}
+
+\paraD
+
+\section{Fonts}\label{sec:fonts}
+\paraB
+
+\paraA
+
+\paraC
+\begin{align}
+  f(x) &= \sum_{i=0}^{\infty} \frac{x^i}{i!}, &
+  g(\theta) &= \oint_{\partial\Omega} \nabla \phi \cdot d\vec{s} \;\supseteq\; \emptyset.
+\end{align}
+
+\paraD
+
+\section{Layout}\label{sec:layout}
+\paraD
+
+\paraA
+
+\paraB
+
+\paraC
+
+\paraA
+
+\section{Links}\label{sec:links}
+The introduction is Section~\ref{sec:intro} and the fonts are discussed in
+Section~\ref{sec:fonts}. An external link: \href{https://example.org/vellum}{the example site}.
+
+\paraB
+
+\paraC
+
+\paraD
+
+\paraA
+
+\section{Conclusion}\label{sec:conclusion}
+\paraA
+
+\paraB
+
+\paraD
+
+\paraC
+
+\paraA
+
+\paraB
+\end{document}

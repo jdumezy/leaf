@@ -1,0 +1,51 @@
+% Vellum test fixture: a three-column page (reading mode keeps it whole: pairing its
+% columns two by two would read them out of order), a blank page (left out of reading mode)
+% and a one-column page.
+\documentclass{article}
+\usepackage{multicol}
+\setlength\columnsep{18pt}
+
+\newcommand\para{%
+  Three narrow columns of text fill this page from top to bottom. Each one is about a third
+  of the text block wide, and the gaps between them are clear of ink from the first line to
+  the last, which is what tells a column apart from a word space.}
+
+\begin{document}
+\begin{multicols}{3}
+\para
+
+\para
+
+\para
+
+\para
+
+\para
+
+\para
+
+\para
+
+\para
+
+\para
+
+\para
+
+\para
+
+\para
+\end{multicols}
+
+\clearpage
+\thispagestyle{empty}
+\mbox{}
+\clearpage
+
+\section*{After the blank page}
+\para
+
+\para
+
+\para
+\end{document}

@@ -1,0 +1,2 @@
+KaTeX v0.19.1 (MIT License, https://github.com/KaTeX/KaTeX), from the GitHub release asset katex.tar.gz
+sha256 751e29ffb0c5bc184f08692a0aa905ff86a59ced07f635a27e72a7b7bc53036c. Only katex.min.js, katex.min.css and woff2 fonts kept.

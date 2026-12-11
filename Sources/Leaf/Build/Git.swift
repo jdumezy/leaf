@@ -1,0 +1,69 @@
+import Foundation
+
+/// Minimal git: status count, init, add -A + commit with a default message. No push.
+@Observable
+final class GitService {
+    let root: URL
+    private(set) var isRepository = false
+    private(set) var changedFiles = 0
+    private(set) var lastMessage: String?
+    private(set) var lastCommitFailed = false
+
+    init(root: URL) {
+        self.root = root
+        refresh()
+    }
+
+    func refresh() {
+        DispatchQueue.global(qos: .utility).async { [root] in
+            let inside = Self.git(["rev-parse", "--is-inside-work-tree"], in: root)
+            let isRepo = inside.status == 0 && inside.output.hasPrefix("true")
+            var count = 0
+            if isRepo {
+                let status = Self.git(["status", "--porcelain", "--", "."], in: root)
+                count = status.output.split(separator: "\n").count
+            }
+            DispatchQueue.main.async {
+                self.isRepository = isRepo
+                self.changedFiles = count
+            }
+        }
+    }
+
+    func initialize() {
+        _ = Self.git(["init"], in: root)
+        refresh()
+    }
+
+    func commitAll(message: String? = nil) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let msg = message ?? "Update \(formatter.string(from: Date()))"
+        DispatchQueue.global(qos: .userInitiated).async { [root] in
+            _ = Self.git(["add", "-A", "--", "."], in: root)
+            let result = Self.git(["commit", "-m", msg], in: root)
+            DispatchQueue.main.async {
+                self.lastCommitFailed = result.status != 0
+                self.lastMessage = result.status == 0 ? "Committed: \(msg)"
+                    : result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.refresh()
+            }
+        }
+    }
+
+    @discardableResult
+    static func git(_ args: [String], in dir: URL) -> (status: Int32, output: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = args
+        p.currentDirectoryURL = dir
+        p.environment = Toolchain.environment
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return (-1, error.localizedDescription) }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}

@@ -1,0 +1,33 @@
+% Two pages with TikZ pictures (PGF literals become vector display lists) and some text.
+\documentclass{article}
+\usepackage{tikz}
+
+\begin{document}
+\section{Shapes}
+The picture below draws a few shapes, a filled path, a dashed line and a label.
+
+\begin{center}
+\begin{tikzpicture}
+  \draw[thick, blue] (0,0) rectangle (3,2);
+  \fill[red!40, opacity=0.6] (1.5,1) circle (0.8);
+  \draw[dashed] (0,0) -- (3,2);
+  \node[draw, rounded corners] at (1.5,-0.6) {Shape label};
+\end{tikzpicture}
+\end{center}
+
+A paragraph after the picture, long enough for the benchmark to insert a word into it.
+
+\newpage
+\section{Transformations}
+Rotated and scaled material is placed through the matrix the literals set up.
+
+\begin{center}
+\begin{tikzpicture}[rotate=20, scale=0.8]
+  \draw[->, green!50!black, line width=1pt] (0,0) -- (4,0) node[right] {Axis};
+  \draw (0,0) .. controls (1,2) and (3,-1) .. (4,1);
+  \node[rotate=45] at (2,1.5) {Turned text};
+\end{tikzpicture}
+\end{center}
+
+The last paragraph closes the document with a sentence of ordinary prose for edits.
+\end{document}

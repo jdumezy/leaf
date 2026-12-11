@@ -1,0 +1,13 @@
+#!/bin/sh
+# leaf [dir]          open a project folder in Leaf (default: current directory)
+# leaf build [dir]    compile from the terminal; prints file:line: error: message
+APP="${LEAF_APP:-/Applications/Leaf.app}"
+if [ ! -d "$APP" ]; then
+  echo "leaf: Leaf.app not found at $APP (set LEAF_APP)" >&2
+  exit 2
+fi
+if [ "${1:-}" = "build" ]; then
+  shift
+  exec "$APP/Contents/MacOS/Leaf" build "$(cd "${1:-.}" && pwd)"
+fi
+exec open -a "$APP" "$(cd "${1:-.}" && pwd)"

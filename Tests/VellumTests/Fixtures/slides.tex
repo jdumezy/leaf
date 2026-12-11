@@ -1,0 +1,78 @@
+% Vellum test fixture: a short beamer deck with TikZ drawings (fills, strokes, opacity,
+% dashes, arrows, rotated text, a shading) and one dark slide, which dark mode leaves as it is.
+\documentclass{beamer}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,shapes.geometric}
+\setbeamertemplate{navigation symbols}{}
+
+\title{Fixture Slides}
+\author{Vellum Tests}
+\date{}
+
+\begin{document}
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{Shapes}
+  \begin{center}
+  \begin{tikzpicture}
+    \fill[blue!60] (0,0) rectangle (2,1.2);
+    \draw[red, very thick, rounded corners] (2.6,0) -- (3.8,1.2) -- (5,0) -- cycle;
+    \fill[green!50!black, opacity=0.5] (6,0.6) circle (0.8);
+    \node[draw, regular polygon, regular polygon sides=6, minimum size=1.4cm, fill=orange!40] at (8.4,0.6) {Hex};
+  \end{tikzpicture}
+  \end{center}
+  Filled and stroked paths with colours and transparency.
+\end{frame}
+
+\begin{frame}{Arrows and Text}
+  \begin{center}
+  \begin{tikzpicture}[>=Stealth]
+    \node[draw, fill=yellow!30] (a) at (0,0) {Source};
+    \node[draw, fill=cyan!30] (b) at (4,0) {Viewer};
+    \draw[->, thick] (a) -- (b) node[midway, above] {page};
+    \draw[->, dashed, purple] (b) to[bend left=40] node[midway, below] {click} (a);
+    \node[rotate=30] at (7,0) {Rotated text};
+  \end{tikzpicture}
+  \end{center}
+  \begin{itemize}
+    \item Nodes with borders and fills.
+    \item Straight, curved and dashed arrows.
+  \end{itemize}
+\end{frame}
+
+{
+\setbeamercolor{background canvas}{bg=black}
+\setbeamercolor{normal text}{fg=white}
+\setbeamercolor{frametitle}{fg=white}
+\usebeamercolor[fg]{normal text}
+\begin{frame}{A Dark Slide}
+  \begin{center}
+  \begin{tikzpicture}
+    \draw[white, thick] (0,0) grid[step=0.5] (4,2);
+    \fill[yellow] (2,1) circle (0.3);
+  \end{tikzpicture}
+  \end{center}
+  White text on a black background.
+\end{frame}
+}
+
+\begin{frame}{A Shading}
+  \begin{center}
+  \begin{tikzpicture}
+    \shade[left color=red, right color=blue] (0,0) rectangle (6,1.5);
+  \end{tikzpicture}
+  \end{center}
+  A horizontal colour gradient.
+\end{frame}
+
+\begin{frame}{Formulas}
+  \[ e^{i\pi} + 1 = 0, \qquad \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}. \]
+  \begin{tikzpicture}
+    \draw[->] (0,0) -- (5,0) node[right] {$x$};
+    \draw[->] (0,0) -- (0,2) node[above] {$y$};
+    \draw[domain=0:4.5, smooth, variable=\x, blue, thick] plot ({\x}, {0.3*\x + 0.4*sin(\x r)});
+  \end{tikzpicture}
+\end{frame}
+\end{document}

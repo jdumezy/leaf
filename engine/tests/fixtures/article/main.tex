@@ -1,0 +1,25 @@
+% Two-page article for the live engine: sections, cross references, an \input file.
+\documentclass{article}
+\usepackage{hyperref}
+
+\begin{document}
+\section{Overview}\label{sec:overview}
+This document is small on purpose so that every run of the live engine stays short.
+It has two pages, a few sections, references between them and a file read with input.
+Section~\ref{sec:details} on page~\pageref{sec:details} continues the description.
+
+A small paragraph follows here, with enough words to be edited by the benchmarks.
+Each sentence is plain prose without commands, so an inserted word changes only one line.
+The engine keeps snapshots after pages and resumes the one before the edited line.
+
+\section{Background}\label{sec:background}
+Typesetting a page takes tens of milliseconds, while a whole document can take seconds.
+Snapshots taken during the first run let an edit restart close to the page it changes.
+Lines that were already read before the snapshot must not change for it to stay valid.
+
+\input{part}
+
+\section{Summary}\label{sec:summary}
+The overview in Section~\ref{sec:overview} and the details in Section~\ref{sec:details} are short.
+They are still enough to check that references, pages and edits behave as expected.
+\end{document}

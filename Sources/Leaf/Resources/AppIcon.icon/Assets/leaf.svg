@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Leaf blade with its midrib cut out (even-odd). -->
+  <path fill="#FFFFFF" fill-rule="evenodd" d="
+    M 318 742
+    C 262 520 380 300 786 262
+    C 812 590 640 772 318 742 Z
+    M 372 692
+    C 470 560 590 430 730 330
+    C 610 452 500 580 400 700 Z"/>
+</svg>

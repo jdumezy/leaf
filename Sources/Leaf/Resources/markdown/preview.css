@@ -1,0 +1,40 @@
+:root {
+    color-scheme: light dark;
+    --ink: light-dark(#242529, #e1e3e7);
+    --muted: light-dark(#626974, #a5aab1);
+    --edge: light-dark(#d7dade, #43474e);
+    --soft: light-dark(#f4f5f7, #24262a);
+    --accent: light-dark(#2267a3, #83b9eb);
+    background: Canvas;
+    color: var(--ink);
+    font: 15px/1.58 -apple-system, BlinkMacSystemFont, sans-serif;
+    overflow-wrap: anywhere;
+}
+body { margin: 0 }
+main { box-sizing: border-box; max-width: 860px; padding: 18px clamp(18px, 5vw, 48px) 25vh; margin: auto }
+main > :first-child { margin-top: 0 }
+h1,h2,h3,h4,h5,h6 { line-height: 1.24; margin: 1.4em 0 .55em; font-weight: 650; letter-spacing: -.015em }
+h1,h2 { padding-bottom: .28em; border-bottom: 1px solid var(--edge) }
+h1 { font-size: 2em } h2 { font-size: 1.5em }
+p,ul,ol,table,blockquote,pre,details { margin: 0 0 .95em }
+ul,ol { padding-left: 1.7em } li > ul,li > ol { margin: .15em 0 }
+.task { list-style: none } .task input { margin-left: -1.5em; accent-color: var(--accent) }
+a { color: var(--accent); text-decoration: none } a:hover { text-decoration: underline }
+code,pre,kbd { font: .9em/1.5 ui-monospace, SFMono-Regular, Menlo, monospace }
+code,kbd { background: var(--soft); border-radius: 4px; padding: .12em .3em }
+kbd { border: 1px solid var(--edge); box-shadow: 0 1px var(--edge) }
+pre { background: var(--soft); border-radius: 8px; padding: 12px 16px; overflow: auto; overflow-wrap: normal }
+pre code { font-size: 1em; padding: 0 } img,svg { max-width: 100%; height: auto }
+blockquote { border-left: 3px solid var(--edge); padding: 0 0 0 1em; color: var(--muted) }
+blockquote > :last-child { margin-bottom: 0 }
+.alert { --alert: var(--accent); border-color: var(--alert); color: inherit }
+.alert b:first-child { color: var(--alert) } .tip { --alert: #498657 } .important { --alert: #9167c1 }
+.warning { --alert: #ab812b } .caution { --alert: #bb5652 }
+table { border-collapse: collapse; display: block; overflow: auto }
+td,th { padding: .35em .8em; border: 1px solid var(--edge) } tbody tr:nth-child(2n) { background: var(--soft) }
+hr { border: 0; height: 2px; background: var(--edge) }
+.remote-image,.mermaid-caption { color: var(--muted); font: -apple-system-caption1 }
+.remote-image { display: inline-block; padding: 2px 6px; background: var(--soft); border-radius: 4px }
+.mermaid-caption { display: block; margin: 0 0 6px } .footnotes { font-size: .88em }
+.math[data-display=true] { overflow: auto } summary { cursor: pointer }
+pre:has(> .mermaid) { background: transparent; padding: 0; white-space: normal; text-align: center }

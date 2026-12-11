@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="katex.min.css">
+<script src="katex.min.js"></script>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+  body { color: #1d1d1f; font: 13px -apple-system, sans-serif; -webkit-user-select: none; cursor: default; }
+  @media (prefers-color-scheme: dark) { body { color: #f5f5f7; } }
+  #out { display: inline-block; padding: 10px 14px; white-space: nowrap; }
+  #out .katex { font-size: 1.32em; }
+  #out .katex-display { margin: 0; }
+  .katex-error { color: #ff453a !important; font: 12px ui-monospace, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="out"></div>
+<script>
+  let lastKey = "";
+  // `id` is echoed back with the size so the app can ignore answers to superseded requests.
+  // The cache key includes the macros: editing a \newcommand re-renders the same formula.
+  function render(tex, display, macros, id) {
+    const key = tex + "\u0000" + display + "\u0000" + JSON.stringify(macros || {});
+    const out = document.getElementById("out");
+    if (key !== lastKey) {
+      lastKey = key;
+      try {
+        katex.render(tex, out, {
+          displayMode: display, throwOnError: true, strict: "ignore", trust: false,
+          macros: Object.assign({}, macros), maxExpand: 2000
+        });
+      } catch (e) {
+        out.innerHTML = "";
+        const span = document.createElement("span");
+        span.className = "katex-error";
+        span.textContent = String(e.message || e).replace(/^KaTeX parse error: /, "");
+        out.appendChild(span);
+      }
+    }
+    const r = out.getBoundingClientRect();
+    window.webkit.messageHandlers.size.postMessage({ w: Math.ceil(r.width), h: Math.ceil(r.height), id: id });
+  }
+</script>
+</body>
+</html>

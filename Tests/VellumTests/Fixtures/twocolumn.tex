@@ -1,0 +1,108 @@
+% Vellum test fixture: a two-column paper (title and abstract across both columns, then
+% columns of text) for reading mode, which shows each column on its own.
+\documentclass[twocolumn]{article}
+\setlength\columnsep{20pt}
+
+\newcommand\paraA{%
+  Reading a two-column paper on a narrow screen means scrolling down the left column, back
+  up to the top of the page and down the right column. A viewer can instead cut each page
+  into its columns and stack them in reading order, so the text flows from one strip to the
+  next and the zoom never has to change.}
+\newcommand\paraB{%
+  To find the columns, the page is drawn small in shades of grey and each vertical line of
+  pixels is counted for ink. The gutter between two columns is a narrow band with almost no
+  ink in the middle of the text block, wide enough not to be the gap between two words.}
+\newcommand\paraC{%
+  Titles, abstracts and wide figures cross the gutter. Rows of ink that span it belong to a
+  band shown across the whole width, scaled down to the width of a column so that the whole
+  document keeps a single zoom level from the first page to the last.}
+
+\title{A Two-Column Fixture for Reading Mode}
+\author{Vellum Tests}
+\date{}
+
+\begin{document}
+\twocolumn[\maketitle\begin{center}\begin{minipage}{0.8\textwidth}\small
+  \textbf{Abstract.} This paper is a test fixture. Its title block runs across both
+  columns; the rest of each page is two columns of text, which reading mode shows one
+  after the other, the left column first.
+\end{minipage}\end{center}\vspace{2em}]
+
+\section{Columns}
+\paraA
+
+\paraB
+
+\paraC
+
+\paraA
+
+\paraB
+
+\section{Gutters}
+\paraC
+
+\paraA
+
+\paraB
+
+\paraC
+
+\paraA
+
+\section{Bands}
+\paraB
+
+\paraC
+
+\paraA
+
+\paraB
+
+\paraC
+
+\section{Order}
+\paraA
+
+\paraB
+
+\paraC
+
+\paraA
+
+\paraB
+
+\paraC
+
+\section{Zoom}
+\paraA
+
+\paraC
+
+\paraB
+
+\paraA
+
+\paraC
+
+\paraB
+
+\paraA
+
+\section{Balance}
+\paraB
+
+\paraC
+
+\paraA
+
+\paraB
+
+\paraC
+
+\paraA
+
+\paraB
+
+\paraC
+\end{document}

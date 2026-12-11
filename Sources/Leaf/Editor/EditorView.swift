@@ -1,0 +1,367 @@
+import AppKit
+import LeafMarkdown
+import LeafVim
+import SwiftUI
+
+struct EditorView: NSViewRepresentable {
+    @Bindable var model: ProjectModel
+    let buffer: TextBuffer
+    @AppStorage("vimEnabled") private var vimEnabled = true
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let (scrollView, textView) = LeafTextView.make()
+        let coordinator = context.coordinator
+        coordinator.textView = textView
+        textView.delegate = coordinator
+        coordinator.completion = CitationCompletion(textView: textView, project: model)
+        coordinator.commands = CommandCompletion(textView: textView, project: model)
+        textView.popupKeyHandler = { [weak coordinator] event in
+            (coordinator?.completion?.handle(event) ?? false) || (coordinator?.commands?.handle(event) ?? false)
+        }
+
+        let vimBuffer = TextViewVimBuffer(textView: textView)
+        vimBuffer.onCommand = { [weak model] command in
+            switch command {
+            case .save, .saveAndClose: model?.saveAndCompile()
+            case .close: break
+            }
+        }
+        coordinator.vimBuffer = vimBuffer
+        let engine = VimEngine(buffer: vimBuffer)
+        engine.onModeChange = { [weak coordinator] mode in coordinator?.vimModeChanged(mode) }
+        textView.vim = engine
+        textView.vimEnabled = vimEnabled
+        coordinator.attach(buffer)
+        // Show the starting mode (NORMAL) right away, not only after the first change.
+        DispatchQueue.main.async { [weak coordinator] in coordinator?.vimModeChanged(engine.mode) }
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.model = model
+        guard let textView = coordinator.textView else { return }
+        if coordinator.buffer !== buffer || (textView.highlighter.markdown != nil) != buffer.isMarkdown { coordinator.attach(buffer) }
+        if textView.vimEnabled != vimEnabled {
+            textView.vimEnabled = vimEnabled
+            coordinator.vimModeChanged(textView.vim?.mode ?? .insert)
+        }
+        coordinator.applyDiagnostics(compile: buffer.isMarkdown ? [] : model.compileDiagnostics(for: buffer.url),
+                                     lint: buffer.isMarkdown ? [] : model.visibleLintDiagnostics)
+        coordinator.setLanguage(model.settings.language)
+        if let request = model.revealRequest, request.file == buffer.url.standardizedFileURL,
+           coordinator.lastReveal != request.id {
+            coordinator.lastReveal = request.id
+            DispatchQueue.main.async {
+                if let comment = request.insertAbove {
+                    coordinator.insertLine(comment, above: request.line)
+                } else {
+                    coordinator.reveal(line: request.line, column: request.column, length: request.length,
+                                       selects: request.selects)
+                }
+            }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(model: model) }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var model: ProjectModel
+        weak var textView: LeafTextView?
+        var buffer: TextBuffer?
+        var completion: CitationCompletion?
+        var commands: CommandCompletion?
+        var vimBuffer: TextViewVimBuffer?
+        var lastReveal: UUID?
+        private let preview = EquationPreview()
+        private var compileSignature = ""
+        private var lintSignature = ""
+        private var language: DocumentLanguage?
+
+        init(model: ProjectModel) {
+            self.model = model
+            super.init()
+            NotificationCenter.default.addObserver(self, selector: #selector(bufferReplacedText(_:)),
+                                                   name: TextBuffer.didReplaceText, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(windowBecameKey(_:)),
+                                                   name: NSWindow.didBecomeKeyNotification, object: nil)
+        }
+
+        // MARK: Buffer switching
+
+        func attach(_ buffer: TextBuffer) {
+            guard let textView, let layoutManager = textView.layoutManager else { return }
+            if let old = self.buffer {
+                // Leave insert/visual mode on the old document first: its undo group must close
+                // on its own undo manager, not on the one of the document coming in.
+                textView.vim?.finishEditing()
+                old.selectedRange = textView.selectedRange()
+                old.scrollY = textView.enclosingScrollView?.contentView.bounds.origin.y ?? 0
+                old.markdownEditorEdit = nil
+                old.storage.removeLayoutManager(layoutManager)
+            }
+            self.buffer = buffer
+            let highlighter = textView.highlighter
+            highlighter.markdown = buffer.isMarkdown ? MarkdownHighlight() : nil
+            if buffer.isMarkdown {
+                buffer.markdownEditorEdit = { [weak highlighter] text, range, delta in
+                    highlighter?.markdownEdited(text, range: range, delta: delta)
+                }
+                textView.inlineErrors = [:]
+                textView.lineMarkers = [:]
+            }
+            // Base attributes on the whole storage (plain text: one font, one paragraph style).
+            let full = NSRange(location: 0, length: buffer.storage.length)
+            buffer.storage.beginEditing()
+            buffer.storage.setAttributes(textView.typingAttributes, range: full)
+            buffer.storage.endEditing()
+            buffer.storage.addLayoutManager(layoutManager)
+            layoutManager.setTemporaryAttributes([:], forCharacterRange: full)
+            textView.highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: true)
+            compileSignature = ""
+            lintSignature = ""
+            let selection = NSRange(location: min(buffer.selectedRange.location, buffer.storage.length), length: 0)
+            textView.setSelectedRange(selection)
+            if let scrollView = textView.enclosingScrollView {
+                // Restore only the vertical position. The clip view's resting x is negative (the
+                // line-number ruler sits inside it), so forcing x = 0 slid the text under the gutter.
+                let clip = scrollView.contentView
+                var target = clip.bounds
+                target.origin.y = buffer.scrollY
+                target = clip.constrainBoundsRect(target)
+                clip.scroll(to: target.origin)
+                scrollView.reflectScrolledClipView(clip)
+            }
+            textView.refreshGutter()
+            preview.hide()
+            completion?.hide()
+            commands?.hide()
+            DispatchQueue.main.async { [weak textView] in textView?.window?.makeFirstResponder(textView) }
+        }
+
+        func detach() {
+            textView?.vim?.finishEditing()
+            preview.hide()
+            completion?.hide()
+            commands?.hide()
+            if let textView, let layoutManager = textView.layoutManager, let buffer {
+                buffer.selectedRange = textView.selectedRange()
+                buffer.markdownEditorEdit = nil
+                buffer.storage.removeLayoutManager(layoutManager)
+            }
+        }
+
+        // MARK: Delegate
+
+        func undoManager(for view: NSTextView) -> UndoManager? { buffer?.undoManager }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView, let layoutManager = textView.layoutManager, let buffer else { return }
+            textView.highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: false)
+            buffer.noteEdit()
+            updateCaretPosition()   // the selection changed before the line table was updated
+            textView.refreshGutter()
+            if buffer.isMarkdown {
+                textView.setNeedsDisplay(textView.visibleRect)
+                return
+            }
+            completion?.update()
+            if completion?.isVisible == true { commands?.hide() } else { commands?.update(typed: true) }
+            updatePreview()
+        }
+
+        /// The buffer's text was replaced from outside (an agent's edit reloaded or merged):
+        /// recompute the line table, colours, gutter and caret position.
+        @objc func bufferReplacedText(_ notification: Notification) {
+            guard let textView, let layoutManager = textView.layoutManager,
+                  let buffer, notification.object as? TextBuffer === buffer else { return }
+            textView.highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: !buffer.isMarkdown)
+            compileSignature = ""
+            lintSignature = ""
+            updateCaretPosition()
+            textView.refreshGutter()
+            textView.needsDisplay = true
+        }
+
+        private func updateCaretPosition() {
+            guard let textView else { return }
+            let selection = textView.selectedRange()
+            let line = textView.highlighter.line(at: selection.location)
+            let lineRange = textView.highlighter.lineRange(line)
+            if model.caretLine != line { model.caretLine = line }
+            let column = selection.location - lineRange.location
+            if model.caretColumn != column { model.caretColumn = column }
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView, let buffer else { return }
+            let selection = textView.selectedRange()
+            buffer.selectedRange = selection
+            let line = textView.highlighter.line(at: selection.location)
+            let lineRange = textView.highlighter.lineRange(line)
+            model.caretLine = line
+            model.caretColumn = selection.location - lineRange.location
+            textView.refreshGutter()
+            if completion?.isVisible == true { completion?.update() }
+            if commands?.isVisible == true { commands?.update(typed: false) }
+            updatePreview()
+        }
+
+        /// Keep spelling marks off commands, math, comments and verbatim.
+        func textView(_ textView: NSTextView, shouldSetSpellingState value: Int, range: NSRange) -> Int {
+            guard let textView = textView as? LeafTextView else { return value }
+            if let markdown = textView.highlighter.markdown { return markdown.checksSpelling(in: range) ? value : 0 }
+            if let token = textView.highlighter.token(at: range.location), token.kind != .text, token.kind != .todo {
+                return 0
+            }
+            if value != 0, !SpellScope.shouldCheck(textView.string as NSString, at: range.location) {
+                return 0
+            }
+            return value
+        }
+
+        func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            // Auto-indent: keep the current line's leading whitespace on Return.
+            if selector == #selector(NSResponder.insertNewline(_:)) {
+                let ns = textView.string as NSString
+                let caret = textView.selectedRange().location
+                let line = ns.lineRange(for: NSRange(location: caret, length: 0))
+                let prefix = ns.substring(with: NSRange(location: line.location, length: caret - line.location))
+                let indent = String(prefix.prefix { $0 == " " || $0 == "\t" })
+                textView.insertText("\n" + indent, replacementRange: textView.selectedRange())
+                return true
+            }
+            if selector == #selector(NSResponder.cancelOperation(_:)) {
+                preview.hide()
+                completion?.hide()
+                return true
+            }
+            return false
+        }
+
+        // MARK: Equation preview
+
+        private func updatePreview() {
+            guard let textView, textView.highlighter.markdown == nil, let window = textView.window, textView.selectedRange().length == 0,
+                  completion?.isVisible != true else { preview.hide(); return }
+            let caret = textView.selectedRange().location
+            guard let region = Core.mathRegion(textView.highlighter.units, at: caret), region.range.length > 0 else {
+                preview.hide(); return
+            }
+            let ns = textView.string as NSString
+            let (tex, display) = MathSource.katexSource(text: ns, content: region.range, display: region.display)
+            guard !tex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { preview.hide(); return }
+            // Anchor below the last line of the region.
+            let endLine = textView.highlighter.lineRange(textView.highlighter.line(at: NSMaxRange(region.range)))
+            let startLine = textView.highlighter.lineRange(textView.highlighter.line(at: region.range.location))
+            let first = textView.firstRect(forCharacterRange: NSRange(location: startLine.location, length: 0), actualRange: nil)
+            let last = textView.firstRect(forCharacterRange: NSRange(location: endLine.location, length: 0), actualRange: nil)
+            let caretRect = textView.firstRect(forCharacterRange: NSRange(location: caret, length: 0), actualRange: nil)
+            let anchor = NSRect(x: display ? first.minX + 24 : caretRect.minX - 20, y: last.minY,
+                                width: 1, height: max(first.maxY - last.minY, last.height))
+            preview.show(tex: tex, display: display, macros: model.macros, anchorInScreen: anchor, in: window)
+        }
+
+        // MARK: Diagnostics
+
+        func applyDiagnostics(compile: [Diagnostic], lint: [Diagnostic]) {
+            guard let textView else { return }
+            let cSig = compile.map { "\($0.line ?? 0)\($0.message)" }.joined()
+            if cSig != compileSignature {
+                compileSignature = cSig
+                var markers: [Int: Diagnostic.Severity] = [:]
+                var inline: [Int: String] = [:]
+                for d in compile {
+                    guard let line = d.line else { continue }
+                    let l = line - 1
+                    markers[l] = min(markers[l] ?? .info, d.severity)
+                    if d.severity == .error, inline[l] == nil { inline[l] = d.message }
+                }
+                textView.lineMarkers = markers
+                textView.inlineErrors = inline
+                textView.needsDisplay = true
+                textView.refreshGutter()
+            }
+            let lSig = lint.map { "\($0.line ?? 0)\($0.context)\($0.message)" }.joined()
+            if lSig != lintSignature {
+                lintSignature = lSig
+                textView.setLintUnderlines(lint)
+            }
+            let message = (compile + lint).first { ($0.line ?? -1) - 1 == model.caretLine }?.message
+            if message != model.caretDiagnostic {
+                DispatchQueue.main.async { [model] in model.caretDiagnostic = message }
+            }
+        }
+
+        /// The spell checker's language is app-wide: re-apply this project's when its window comes forward.
+        @objc func windowBecameKey(_ notification: Notification) {
+            guard let window = notification.object as? NSWindow, window === textView?.window,
+                  let language else { return }
+            self.language = nil
+            setLanguage(language)
+        }
+
+        func setLanguage(_ language: DocumentLanguage) {
+            guard self.language != language else { return }
+            self.language = language
+            let checker = NSSpellChecker.shared
+            let candidates = [language.rawValue, String(language.rawValue.prefix(2))]
+            if let match = candidates.first(where: { checker.availableLanguages.contains($0) }) {
+                checker.setLanguage(match)
+            }
+            checker.automaticallyIdentifiesLanguages = false
+            textView?.checkTextInDocument(nil)
+        }
+
+        // MARK: Vim / navigation
+
+        func vimModeChanged(_ mode: VimMode) {
+            guard let textView else { return }
+            if !textView.vimEnabled { model.vimMode = ""; return }
+            switch mode {
+            case .normal: model.vimMode = "NORMAL"
+            case .insert: model.vimMode = "INSERT"
+            case .visual: model.vimMode = "VISUAL"
+            case .visualLine: model.vimMode = "VISUAL LINE"
+            case .replace: model.vimMode = "REPLACE"
+            case .commandLine(let text):
+                // ":w", "/pattern" or "?pattern", as typed.
+                let typed = textView.vim?.pendingKeys ?? ""
+                model.vimMode = typed.isEmpty ? ":" + text : typed
+            }
+            textView.needsDisplay = true
+        }
+
+        /// Inserts `text` as its own line above `line`, indented like it, as one undoable edit.
+        func insertLine(_ text: String, above line: Int) {
+            guard let textView else { return }
+            let range = textView.highlighter.lineRange(line)
+            let ns = textView.string as NSString
+            let lineText = ns.substring(with: NSRange(location: range.location, length: min(range.length, ns.length - range.location)))
+            let indent = String(lineText.prefix { $0 == " " || $0 == "\t" })
+            let insertion = indent + text + "\n"
+            let at = NSRange(location: range.location, length: 0)
+            guard textView.shouldChangeText(in: at, replacementString: insertion) else { return }
+            textView.textStorage?.replaceCharacters(in: at, with: insertion)
+            textView.didChangeText()
+            textView.undoManager?.setActionName("Add Comment")
+            reveal(line: line, column: (indent as NSString).length, length: (text as NSString).length)
+        }
+
+        func reveal(line: Int, column: Int, length: Int = 0, selects: Bool = false) {
+            guard let textView else { return }
+            let range = textView.highlighter.lineRange(line)
+            let location = range.location + min(column, range.length)
+            let word = NSRange(location: location, length: min(length, NSMaxRange(range) - location))
+            // Caret at the clicked word (or line start), or the word selected; flash the word, or the whole line.
+            textView.setSelectedRange(selects ? word : NSRange(location: location, length: 0))
+            textView.scrollRangeToVisible(range)
+            textView.showFindIndicator(for: word.length > 0 ? word : (range.length > 0 ? range : word))
+            textView.window?.makeFirstResponder(textView)
+        }
+    }
+}

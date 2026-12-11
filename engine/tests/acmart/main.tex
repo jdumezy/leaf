@@ -1,0 +1,64 @@
+% Small acmart sigconf paper to check whether the live engine handles acmart.
+\documentclass[sigconf]{acmart}
+\setcopyright{none}
+\usepackage{lipsum}
+\acmConference[Leaf '27]{Leaf Test Conference}{June 2027}{Paris, France}
+
+\begin{document}
+\title{Testing the Live Engine with acmart}
+\author{Ada Example}
+\affiliation{\institution{Example University}\city{Paris}\country{France}}
+\email{ada@example.org}
+
+\begin{abstract}
+This short paper exercises the acmart sigconf class so that the live engine can be measured on it.
+It has sections, an equation, a table, a figure, cross references and citations.
+\end{abstract}
+
+\keywords{live preview, LuaLaTeX, snapshots}
+
+\maketitle
+
+\section{Introduction}\label{sec:intro}
+Instant previews of typeset documents help authors see the effect of each change immediately.
+Section~\ref{sec:method} describes the method and Section~\ref{sec:eval} evaluates it, following the classic approach of Knuth~\cite{knuth84}.
+The engine keeps one process per document and forks a snapshot after each page it ships.
+When the author edits the source, the newest snapshot that has not yet read the edited line resumes typesetting.
+This keeps the work proportional to a page instead of the whole document.
+
+\section{Method}\label{sec:method}
+The cost of a full run grows with the length of the document, while the cost of a resumed run does not.
+We therefore measure the time from an edit to the arrival of the page that shows it.
+\begin{equation}\label{eq:cost}
+  T_{\mathrm{edit}} = T_{\mathrm{resume}} + T_{\mathrm{page}} + T_{\mathrm{emit}}
+\end{equation}
+Equation~\eqref{eq:cost} splits the latency into three parts that we measure separately.
+The first part is the time to fork a new head from a snapshot and to give it the new text.
+The second part is the time TeX needs to typeset one page of the document.
+The third part is the time to write a complete PDF file that ends with the new page.
+\begin{table}[t]
+  \caption{Parts of the latency.}\label{tab:parts}
+  \begin{tabular}{lr}
+    \toprule
+    Part & Typical time \\
+    \midrule
+    Resume & a few ms \\
+    Page & tens of ms \\
+    Emit & tens of ms \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+Table~\ref{tab:parts} lists typical values for each part on a laptop.
+
+\section{Evaluation}\label{sec:eval}
+\lipsum[1-6]
+We evaluated the approach on a short paper, a thesis and a slide deck, as described by Lamport~\cite{lamport94}.
+\lipsum[7-12]
+
+\section{Conclusion}
+Snapshots make the preview of long documents as fast as the preview of short ones.
+\lipsum[13-16]
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+\end{document}
