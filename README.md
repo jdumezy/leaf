@@ -4,6 +4,8 @@
 
 <p align="center">A native macOS LaTeX editor with instant live preview.</p>
 
+<p align="center"><img src="docs/images/screenshot.png" alt="Leaf with a LaTeX source and its live PDF side by side"></p>
+
 ## Features
 
 - Live preview as you type: only the page you edit is re-typeset, in tens of milliseconds.

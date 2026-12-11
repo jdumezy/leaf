@@ -30,10 +30,14 @@ cp -R engine/lua/sprig "$APP/Contents/Resources/"
 # The icon is an Icon Composer document (light, dark, clear and tinted appearances). actool compiles it
 # into Assets.car, which macOS 26 uses, plus an AppIcon.icns fallback.
 ICONTMP="$(mktemp -d)"
-xcrun actool Sources/Leaf/Resources/AppIcon.icon --compile "$APP/Contents/Resources" \
+# actool resolves paths in a separate service, so they must be absolute.
+xcrun actool "$PWD/Sources/Leaf/Resources/AppIcon.icon" --compile "$PWD/$APP/Contents/Resources" \
   --platform macosx --minimum-deployment-target 26.0 --app-icon AppIcon \
   --output-partial-info-plist "$ICONTMP/partial.plist" >/dev/null
 rm -rf "$ICONTMP"
+for f in Assets.car AppIcon.icns; do
+  [ -f "$APP/Contents/Resources/$f" ] || { echo "error: the app icon was not compiled ($f missing)" >&2; exit 1; }
+done
 codesign --force --sign - --timestamp=none "$APP/Contents/Helpers/sprig" >/dev/null
 codesign --force --sign - --timestamp=none "$APP" >/dev/null
 echo "Built $APP"
