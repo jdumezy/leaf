@@ -1,13 +1,7 @@
 import SwiftUI
 import Vellum
 
-/// Text selected in the PDF, located on the original PDF: 1-based page, point from the top.
-struct PDFTextAnchor: Equatable {
-    var page: Int
-    var x: Double
-    var y: Double
-    var text: String
-}
+typealias PDFTextAnchor = VellumSelection
 
 /// A forward-search target in the PDF (page is 1-based, rect in PDF page coordinates).
 struct PDFSyncTarget: Equatable {
@@ -37,6 +31,15 @@ enum SyncTeX {
         guard let page, let h, let v else { return nil }
         // synctex reports top-left based coordinates; flipped later against the page height.
         return PDFSyncTarget(page: page, rect: CGRect(x: h, y: v, width: max(w ?? 40, 40), height: max(hh ?? 10, 10)))
+    }
+
+    static func sourceHint(_ click: SourceClick, main: URL, pdf: URL) -> (URL, Int)? {
+        if let path = click.sourceFile, let line = click.sourceLine {
+            let file = URL(fileURLWithPath: path, relativeTo: main.deletingLastPathComponent())
+            return (file.standardizedFileURL, max(0, line - 1))
+        }
+        let point = click.wordPoint ?? CGPoint(x: click.x, y: click.y)
+        return backward(pdf: pdf, page: click.page + 1, x: point.x, y: point.y)
     }
 
     /// PDF location → source file and 0-based line.
@@ -90,13 +93,8 @@ struct PDFPane: View {
                 let reading = model.pdfReadingMode
                 VellumPane(url: shown.url, generation: shown.generation, livePage: model.live.pageUpdate,
                            dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
-                           fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { click in
-                    if let file = click.sourceFile, let line = click.sourceLine {
-                        model.syncFromSource(file: file, line: line, word: click.word)
-                    } else {
-                        model.syncFromPDF(page: click.page + 1, x: click.x, y: click.y, word: click.word)
-                    }
-                }, onSelect: { anchor in
+                           fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { model.syncFromPDF($0) },
+                           onSelect: { anchor in
                     if model.pdfSelection != anchor { model.pdfSelection = anchor }
                 }, onSelectionRect: { rect in
                     if selectionRect != rect { selectionRect = rect }
@@ -207,7 +205,7 @@ private struct VellumPane: NSViewRepresentable {
         defer { HitchLog.end(hitch, "PDF pane update") }
         let onCommandClick = onCommandClick, onSelect = onSelect
         view.onSourceClick = onCommandClick
-        view.onSelection = { s in onSelect(s.map { PDFTextAnchor(page: $0.page + 1, x: $0.x, y: $0.y, text: $0.text) }) }
+        view.onSelection = onSelect
         view.onSelectionRect = onSelectionRect
         view.onVisiblePages = onVisiblePages
         view.onFindRequest = onFindRequest

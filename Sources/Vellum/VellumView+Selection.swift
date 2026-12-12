@@ -151,13 +151,11 @@ extension VellumView {
         }
         let (i, range) = first
         let page = pages[i]
-        let rects = page.source.text.rects(range, within: crop(i))
-        guard let r = rects.first else { onSelection?(nil); return }
-        // The start of the selection: left edge, middle of its first line.
-        let lineHeight = min(r.height, 12)
-        let point = CGPoint(x: r.minX + 1, y: r.maxY - lineHeight / 2)
-        let media = page.source.mediaBox
-        onSelection?(VellumSelection(page: page.sourceIndex, x: point.x - media.minX, y: media.maxY - point.y, text: text))
+        guard let start = page.source.selectionStart(page: page.sourceIndex, range: range, within: crop(i)) else {
+            onSelection?(nil)
+            return
+        }
+        onSelection?(VellumSelection(start: start, text: text))
     }
 
     func reportSelectionRect() {
@@ -177,20 +175,8 @@ extension VellumView {
     func sourceClick(at p: CGPoint) {
         guard let (i, point) = pagePoint(p) else { return }
         let page = pages[i]
-        let text = page.source.text
-        let word = text.word(at: point, within: crop(i))
+        let click = page.source.sourceClick(page: page.sourceIndex, at: point, within: crop(i))
         clearSelection(notify: true)
-        let media = page.source.mediaBox
-        var click = SourceClick(page: page.sourceIndex, x: point.x - media.minX, y: media.maxY - point.y, word: word)
-        // A display-list page knows the source line of each glyph: the one clicked, or the nearest on its line.
-        if let files = page.source.list?.fonts.files, let caret = text.caret(at: point, within: crop(i)), !text.glyphs.isEmpty {
-            let g = text.glyphs[min(caret, text.glyphs.count - 1)]
-            let hit = text.glyph(at: point, within: crop(i)).map { text.glyphs[$0] } ?? g
-            if let (file, line) = hit.source, files.indices.contains(file) {
-                click.sourceFile = files[file]
-                click.sourceLine = line
-            }
-        }
         onSourceClick?(click)
     }
 
@@ -215,3 +201,69 @@ extension VellumView: NSMenuItemValidation {
     }
 }
 
+extension SourcePage {
+    /// Use the selected glyph itself, including in a cropped column or a superscript.
+    public func selectionStart(page: Int, range: Range<Int>, within crop: CGRect? = nil) -> SourceClick? {
+        let glyphs = text.glyphs
+        for i in range.clamped(to: glyphs.indices) {
+            let r = glyphs[i].rect
+            let point = CGPoint(x: r.midX, y: r.midY)
+            if let crop, !crop.contains(point) { continue }
+            let start = CGPoint(x: r.minX + min(1, r.width / 2), y: r.midY)
+            // Some diagrams paint the same label twice at identical coordinates.
+            // Both selections should use the same context as a click on that label.
+            let hit = sourceGlyph(at: point, within: crop)
+            let index = hit.flatMap { glyphs[$0] == glyphs[i] ? $0 : nil } ?? i
+            return sourceClick(page: page, at: start, within: crop, selected: index)
+        }
+        return nil
+    }
+
+    /// The page number is the index in the original document, even on a one-page live update.
+    public func sourceClick(page: Int, at point: CGPoint, within crop: CGRect? = nil) -> SourceClick {
+        sourceClick(page: page, at: point, within: crop, selected: sourceGlyph(at: point, within: crop))
+    }
+
+    /// Tall operator boxes can overlap text on the preceding line. Prefer the
+    /// glyph whose centre is closest to the pointer, independent of paint order.
+    private func sourceGlyph(at point: CGPoint, within crop: CGRect?) -> Int? {
+        let text = self.text
+        var best: Int?
+        var distance = CGFloat.infinity
+        for line in text.lines where line.rect.insetBy(dx: -1, dy: -1).contains(point) {
+            for i in line.range {
+                let r = text.glyphs[i].rect
+                guard r.insetBy(dx: -0.5, dy: -0.5).contains(point) else { continue }
+                let center = CGPoint(x: r.midX, y: r.midY)
+                if let crop, !crop.contains(center) { continue }
+                let d = hypot(center.x - point.x, center.y - point.y)
+                if d < distance {
+                    best = i
+                    distance = d
+                }
+            }
+        }
+        return best
+    }
+
+    private func sourceClick(page: Int, at point: CGPoint, within crop: CGRect?, selected: Int?) -> SourceClick {
+        let text = self.text
+        var click = SourceClick(page: page, x: point.x - mediaBox.minX, y: mediaBox.maxY - point.y, word: nil)
+        if let index = selected {
+            let range = text.wordRange(around: index)
+            click.word = text.string(range)
+            let middle = text.glyphs[range.lowerBound + range.count / 2].rect
+            click.wordPoint = CGPoint(x: middle.midX - mediaBox.minX, y: mediaBox.maxY - middle.midY)
+            let lo = range.lowerBound, hi = range.upperBound
+            click.before = text.string(max(0, lo - 64)..<lo, within: crop)
+            click.after = text.string(hi..<min(hi + 64, text.glyphs.count), within: crop)
+        }
+        if let files = list?.fonts.files, !text.glyphs.isEmpty,
+           let i = selected ?? text.caret(at: point, within: crop),
+           let (file, line) = text.glyphs[min(i, text.glyphs.count - 1)].source, files.indices.contains(file) {
+            click.sourceFile = files[file]
+            click.sourceLine = line
+        }
+        return click
+    }
+}

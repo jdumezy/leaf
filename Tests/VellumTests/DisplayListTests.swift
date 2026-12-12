@@ -16,6 +16,24 @@ final class DisplayListTests: XCTestCase {
         XCTAssertEqual(glyphs.map { $0.source?.line }, [12, 13])
     }
 
+    func testInterwordGlueDoesNotConsumeGlyphs() throws {
+        let fonts = FontTable(fonts: [.init(id: 1, format: .type1, size: 10, path: "")], files: ["paper.tex"])
+        let run = DisplayList.GlyphRun(font: 1, colour: 0, text: "One two three",
+                                      glyphs: Array(repeating: 1, count: 11),
+                                      positions: [0,5,10,20,25,30,40,45,50,55,60].map { CGPoint(x: $0, y: 30) })
+        let list = DisplayList(size: CGSize(width: 80, height: 50), lines: [
+            .init(box: .zero, hash: 0, file: 0, line: 42, ops: 0..<1)
+        ], ops: [.glyphs(run)], fonts: fonts)
+        let page = SourcePage(list: list, number: 1)
+        XCTAssertEqual(page.text.string, "One two three")
+        let click = page.sourceClick(page: 6, at: CGPoint(x: 41, y: 32.5))
+        XCTAssertEqual(click.word, "three")
+        XCTAssertEqual(click.before, "One two")
+        XCTAssertEqual(click.sourceFile, "paper.tex")
+        XCTAssertEqual(click.sourceLine, 42)
+        XCTAssertEqual(page.selectionStart(page: 6, range: 6..<11), click)
+    }
+
     static let fontDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vellum-test-fonts")
 
     /// A display list of a fixture's page, with source lines numbered 1, 2, 3… and the file "main.tex".

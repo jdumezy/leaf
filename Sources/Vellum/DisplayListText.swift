@@ -49,13 +49,32 @@ enum DisplayListText {
     /// The run's text split over its glyphs: one character each when the counts agree; otherwise
     /// each glyph takes the characters its own Unicode stands for (a ligature "ffi" takes three).
     static func split(_ run: DisplayList.GlyphRun, font: FontTable.Font) -> [String] {
-        let chars = run.text.map(String.init)
+        // Sprig puts interword glue in the Unicode string but emits no glyph for it.
+        // Counting those spaces shifts every subsequent word away from its actual box.
+        // Real space glyphs (including runs built from PDFs) still take up a slot.
+        var chars = run.text.map(String.init)
+        if chars.count > run.glyphs.count {
+            let letters = chars.filter { $0 != " " }
+            if letters.count >= run.glyphs.count {
+                chars = letters
+            } else if let encoding = font.encoding {
+                // Sprig's Unicode table omits some accented Type 1 glyphs. Recover
+                // the entire run from its encoding only when every name is known.
+                let decoded = run.glyphs.compactMap { g -> String? in
+                    guard encoding.indices.contains(Int(g)), let name = encoding[Int(g)] else { return nil }
+                    return GlyphNames.unicode(name)
+                }
+                if decoded.count == run.glyphs.count { return decoded }
+            }
+        }
         if chars.count == run.glyphs.count { return chars }
+        let graphicsFont = font.format == .type1 ? nil :
+            FontCache.ctFont(path: font.path, face: font.faceIndex, size: font.size).map { CTFontCopyGraphicsFont($0, nil) }
         var out: [String] = []
         var k = 0
         for (i, g) in run.glyphs.enumerated() {
             let remainingGlyphs = run.glyphs.count - i - 1
-            var n = max(1, glyphLength(font, g))
+            var n = max(1, glyphLength(font, g, graphicsFont))
             n = min(n, max(0, chars.count - k - remainingGlyphs))   // leave one character per glyph after
             if i == run.glyphs.count - 1 { n = chars.count - k }    // the last glyph takes the rest
             let part = k < chars.count ? chars[k..<min(chars.count, k + max(n, 0))].joined() : ""
@@ -65,7 +84,10 @@ enum DisplayListText {
         return out
     }
 
-    private static func glyphLength(_ font: FontTable.Font, _ g: UInt16) -> Int {
+    private static func glyphLength(_ font: FontTable.Font, _ g: UInt16, _ graphicsFont: CGFont?) -> Int {
+        if let name = graphicsFont?.name(for: g) as String? {
+            return GlyphNames.unicode(name)?.count ?? 1
+        }
         guard font.format == .type1, let t1 = FontCache.type1(path: font.path), g < 256,
               let name = font.encoding?[Int(g)] ?? t1.encoding[Int(g)], let u = GlyphNames.unicode(name) else { return 1 }
         return u.count
