@@ -104,7 +104,10 @@ final class ProjectModel {
     @ObservationIgnored var cryptobibChecking = false
 
     // Derived
-    var mainFile: URL?
+    let comparison: PDFComparison
+    var mainFile: URL? {
+        didSet { if oldValue != mainFile { comparison.refresh() } }
+    }
     private(set) var outline: [OutlineItem] = []
     /// Every `% TODO / FIX / AI / COMMENT` in the project's .tex files, in file order.
     private(set) var taggedComments: [TaggedComment] = []
@@ -141,7 +144,14 @@ final class ProjectModel {
     var displayedPDF: DisplayedPDF?
     var displayCounter = 0
     var lastShownBuild = -1
-    var idleCompileWork: DispatchWorkItem?
+    var idleCompileWork: DispatchWorkItem? { didSet { updateBuildActivity() } }
+    @ObservationIgnored private var savingEdits = false { didSet { updateBuildActivity() } }
+
+    func updateBuildActivity() {
+        let busy = compiler.state == .running || idleCompileWork != nil || savingEdits ||
+            live.state == .starting || live.servicingEdit
+        PDFDiffScheduler.shared.activity(root, busy: busy)
+    }
     let bib = BibIndex()
 
     private var watcher: FileWatcher?
@@ -160,10 +170,13 @@ final class ProjectModel {
         self.pdfDarkPages = UserDefaults.standard.object(forKey: "pdfDarkPages:" + root.path) as? Bool
         self.pdfReadingMode = UserDefaults.standard.bool(forKey: "pdfReadingMode:" + root.path)
         self.tree = FileNode.scan(root)
+        self.comparison = PDFComparison(root: root)
         self.compiler = Compiler(root: root)
         self.live = Sprig(project: root)
         self.git = GitService(root: root)
         compiler.engine = settings.engine
+        compiler.activityChanged = { [weak self] in self?.updateBuildActivity() }
+        live.activityChanged = compiler.activityChanged
         compiler.onFinish = { [weak self] in self?.buildFinished() }
         live.onFullPDF = { [weak self] in self?.liveProducedPDF() }
         detectMainFile()
@@ -174,6 +187,7 @@ final class ProjectModel {
         reconcileEPrintImports()
         recomputeOutline()
         compiler.run(clean: false)
+        comparison.open(self)
     }
 
     // MARK: Diagnostic holds
@@ -293,6 +307,7 @@ final class ProjectModel {
             buffer.scheduleMarkdownSave()
             return
         }
+        if !savingEdits { savingEdits = true }
         noteTyping(buffer)
         saveWork?.cancel()
         saveRevision += 1
@@ -307,6 +322,7 @@ final class ProjectModel {
     private func autosaveSources(revision: Int) {
         let dirty = buffers.values.filter { !$0.isMarkdown && $0.isDirty && !$0.hasConflict }
         var remaining = dirty.count
+        if remaining == 0 { savingEdits = false }
         var wroteAny = false
         for buffer in dirty {
             buffer.autosave { [weak self] written in
@@ -319,6 +335,7 @@ final class ProjectModel {
                     }
                 }
                 remaining -= 1
+                if remaining == 0, self.saveRevision == revision { self.savingEdits = false }
                 guard remaining == 0, wroteAny, self.saveRevision == revision,
                       self.settings.liveCompile, !self.isCompletingCitation else { return }
                 if self.live.state == .live {
@@ -331,6 +348,7 @@ final class ProjectModel {
     }
 
     func saveAll() {
+        savingEdits = false
         saveWork?.cancel()
         saveRevision += 1
         buffers.values.forEach { $0.save() }
@@ -421,6 +439,7 @@ final class ProjectModel {
         settings.save(to: root)
         if settings.engine != old.engine {
             compiler.engine = settings.engine
+            comparison.refresh()
             live.reset()
             compiler.run(clean: true)
         }

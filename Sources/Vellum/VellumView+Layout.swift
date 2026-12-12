@@ -12,6 +12,7 @@ extension VellumView {
         for (i, layer) in pageLayers.enumerated() where i < columns.frames.count {
             layer.place(columns.frames[i])
         }
+        drawDiff(force: true)
         CATransaction.commit()
     }
 

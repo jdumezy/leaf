@@ -30,7 +30,14 @@ final class Sprig {
     /// Display lists instead of page PDFs (off: `defaults write <bundle id> SprigDisplayLists -bool NO`).
     static var displayLists: Bool { UserDefaults.standard.object(forKey: "SprigDisplayLists") as? Bool ?? true }
 
-    private(set) var state: State = .off
+    var activityChanged: (() -> Void)?
+    private(set) var servicingEdit = false { didSet { activityChanged?() } }
+    private(set) var state: State = .off {
+        didSet {
+            if !isRunning { servicingEdit = false }
+            activityChanged?()
+        }
+    }
     private(set) var pageUpdate: PageUpdate?
     /// The newest complete live PDF (a private copy: the engine deletes its own files).
     private(set) var fullPDF: URL?
@@ -244,6 +251,7 @@ final class Sprig {
     /// An edit to an open file, as NSTextStorage reports it: `range` in the text before the edit.
     func edit(file: URL, range: NSRange, text: String) {
         guard isRunning else { return }
+        if !servicingEdit { servicingEdit = true }
         lastEditAt = Date()
         send(["edit": file.path, "range": [range.location, range.length], "text": text])
     }
@@ -367,6 +375,7 @@ final class Sprig {
                 let previous = self.fullPDF
                 self.fullPDF = copy
                 self.fullPDFSerial += 1
+                self.servicingEdit = false
                 self.onFullPDF?()
                 // Keep the previous copy a moment: the view may still be reading it.
                 if let previous {

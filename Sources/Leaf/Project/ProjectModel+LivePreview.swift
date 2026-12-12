@@ -4,7 +4,10 @@ import Foundation
 extension ProjectModel {
     func scheduleIdleCompile() {
         idleCompileWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.compiler.run(clean: false, automatic: true) }
+        let work = DispatchWorkItem { [weak self] in
+            self?.idleCompileWork = nil
+            self?.compiler.run(clean: false, automatic: true)
+        }
         idleCompileWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
     }

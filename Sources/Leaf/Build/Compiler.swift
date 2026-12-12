@@ -36,7 +36,8 @@ final class Compiler {
     var mainFile: URL?
     var engine: TeXEngine = .lualatex
 
-    private(set) var state: State = .idle
+    private(set) var state: State = .idle { didSet { activityChanged?() } }
+    var activityChanged: (() -> Void)?
     private(set) var diagnostics: [Diagnostic] = []
     private(set) var log = ""
     private(set) var toolOutput = ""
@@ -126,13 +127,16 @@ final class Compiler {
         return nil
     }
 
-    func arguments(for main: URL) -> [String] {
-        engineFlags(for: main) + [
-            "-interaction=nonstopmode",
-            "-file-line-error",
-            "-synctex=1",
-            "-recorder",
-            "-outdir=\(buildDirectory.path)",
+    static let pdfFlags = [
+        "-interaction=nonstopmode",
+        "-file-line-error",
+        "-synctex=1",
+        "-recorder",
+    ]
+
+    func arguments(for main: URL, output: URL? = nil) -> [String] {
+        engineFlags(for: main) + Self.pdfFlags + [
+            "-outdir=\((output ?? buildDirectory).path)",
             relativePath(of: main),
         ]
     }
