@@ -157,7 +157,8 @@ extension VellumView {
         let lineHeight = min(r.height, 12)
         let point = CGPoint(x: r.minX + 1, y: r.maxY - lineHeight / 2)
         let media = page.source.mediaBox
-        onSelection?(VellumSelection(page: page.sourceIndex, x: point.x - media.minX, y: media.maxY - point.y, text: text))
+        onSelection?(VellumSelection(page: page.sourceIndex, x: point.x - media.minX, y: media.maxY - point.y,
+                                     text: text, addition: page.source.addition(at: point)))
     }
 
     func reportSelectionRect() {

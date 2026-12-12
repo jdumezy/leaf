@@ -6,6 +6,10 @@ struct SourceDiff {
         let line: Int
         let column: Int
         let destination: String
+        var removed: String?
+        var formula = false
+        // One source line per blue token, including multiline changes.
+        var additionLines: [Int] = []
     }
     struct Marked {
         let text: String
@@ -24,14 +28,31 @@ struct SourceDiff {
     }
 
     // Delay package loading so the document class and the user's xcolor options win.
-    // The extra group in uwave keeps a formula or a nested command in a single box.
+    // Save each passage at the edit site, so Sprig snapshots include the boxes
+    // computed so far. Raw shipouts after the last page bypass headers, page
+    // counters and the two-column output routine. Never add a source newline.
     static let preamble = [
-        #"\AddToHook{begindocument/before}{\RequirePackage{xcolor}\IfPackageLoadedTF{ulem}{}{\RequirePackage[normalem]{ulem}}}"#,
+        #"\AddToHook{begindocument/before}{\RequirePackage{xcolor}}"#,
         #"\protected\long\def\LeafAdd#1{{\color[RGB]{20,98,214}#1}}"#,
-        #"\protected\def\LeafDel#1{{\color[RGB]{201,39,55}\uwave{{#1}}}}"#,
-        #"\protected\def\LeafDisplay#1{\[\mbox{\LeafDel{$\displaystyle #1$}}\]}"#,
         #"\protected\def\LeafMark{\ifvmode\nointerlineskip\vbox to0pt{\hbox{\llap{\LeafAdd{\vrule width1.5pt height7pt}\kern3pt}}\vss}\else\LeafAdd{\vrule width1.5pt height7pt}\fi}"#,
-        #"\protected\def\LeafAt#1{\ifdefined\pdfextension\pdfextension dest name{#1} xyz\relax\else\ifdefined\pdfdest\pdfdest name{#1} xyz\relax\fi\fi}"#
+        #"\protected\def\LeafAt#1{\ifdefined\pdfextension\pdfextension dest name{#1} xyz\relax\else\ifdefined\pdfdest\pdfdest name{#1} xyz\relax\fi\fi}"#,
+        #"\newcount\LeafCount\newcount\LeafIndex\newcount\LeafPart\newbox\LeafSlice"#,
+        #"\def\LeafBox#1{\csname LeafSaved#1\endcsname}"#,
+        #"\protected\long\def\LeafDel#1#2{\global\advance\LeafCount by1\relax"#,
+        #"\expandafter\newbox\csname LeafSaved\the\LeafCount\endcsname"#,
+        #"\expandafter\gdef\csname LeafName\the\LeafCount\endcsname{#1}"#,
+        #"\global\setbox\LeafBox{\the\LeafCount}=\vbox{\hsize=164bp\relax\raggedright"#,
+        #"\advance\baselineskip by4pt\lineskip=4pt\lineskiplimit=4pt\noindent#2\par}}"#,
+        #"\def\LeafShip{\ifdim\ht\LeafBox{\the\LeafIndex}>.68\paperheight"#,
+        #"\setbox\LeafSlice=\vsplit\LeafBox{\the\LeafIndex} to.68\paperheight"#,
+        #"\else\setbox\LeafSlice=\box\LeafBox{\the\LeafIndex}\fi"#,
+        #"\csname tex_shipout:D\endcsname\vbox{\kern12bp\hbox{\kern12bp"#,
+        #"\LeafAt{leaf.cut.\csname LeafName\the\LeafIndex\endcsname.\the\LeafPart}\box\LeafSlice}}"#,
+        #"\advance\LeafPart by1\relax\ifvoid\LeafBox{\the\LeafIndex}\else\expandafter\LeafShip\fi}"#,
+        #"\AddToHook{enddocument/afterlastpage}{\begingroup\LeafIndex=1\relax"#,
+        #"\ifdefined\pdfvariable\pdfvariable pageattr{/LeafRemoval true}\else\ifdefined\pdfpageattr\pdfpageattr{/LeafRemoval true}\fi\fi"#,
+        #"\loop\ifnum\LeafIndex<\numexpr\LeafCount+1\relax\LeafPart=0\relax\LeafShip"#,
+        #"\advance\LeafIndex by1\relax\repeat\endgroup}"#
     ].joined()
 
     func mark(_ text: String, coarse: Set<Int> = []) -> Marked {
@@ -54,24 +75,39 @@ struct SourceDiff {
             result += now.bytes[cursor..<at]
             cursor = at
             let column = String(decoding: now.bytes[lineStart..<at], as: UTF8.self).utf16.count
-            let destination = "leaf.\(id).\(changes.count)"
-            changes.append(Change(line: line, column: column, destination: destination))
-            result += "\\LeafAt{\(destination)}".utf8
+            // The HEAD boundary stays fixed when a user adds an unrelated edit
+            // earlier in the file. Keep later destinations and Sprig edits local.
+            let destination = "leaf.\(id).\(removed.lowerBound)"
+            var change = Change(line: line, column: column, destination: destination)
+            let marker = "\\LeafAt{\(destination)}"
             if coarse.contains(line) {
+                result += marker.utf8
                 result += #"\LeafMark{}"#.utf8
+                changes.append(change)
                 continue
             }
-            var visible = false
+            var body = "", quote = ""
             var priorEnd: Int?
             for token in previous {
                 guard let deletion = Self.deletion(token) else { continue }
-                if let priorEnd, token.start > priorEnd { result.append(32) }
+                if let priorEnd, token.start > priorEnd {
+                    body += " "
+                    quote += " "
+                }
                 priorEnd = token.end
-                result += deletion.utf8
-                visible = true
+                body += deletion
+                quote += token.comparisonText
             }
-            if visible && at < now.bytes.count && (!added.isEmpty || ![33, 44, 46, 58, 59, 63].contains(now.bytes[at])) {
-                result.append(32)
+            let nextKind = new.indices.contains(added.lowerBound) ? new[added.lowerBound].kind : nil
+            let display = current.first.flatMap(Self.displayDelimiters)
+            if nextKind == .word || nextKind == .format || nextKind == .math {
+                result += #"\leavevmode"#.utf8
+            }
+            if display == nil { result += marker.utf8 }
+            if !body.isEmpty {
+                result += "\\LeafDel{\(destination)}{\(body)}".utf8
+                change.removed = quote
+                change.formula = previous.count == 1 && (previous.first?.kind == .display || previous.first?.kind == .alignment)
             }
             for token in current {
                 switch token.kind {
@@ -79,13 +115,24 @@ struct SourceDiff {
                 default: break
                 }
                 result += now.bytes[cursor..<token.start]
-                result += #"\LeafAdd{"#.utf8
-                result += token.bytes
-                result.append(125)
+                let span = "\(destination).\(change.additionLines.count)"
+                change.additionLines.append(token.line)
+                let start = "\\LeafAt{\(span).s}", end = "\\LeafAt{\(span).e}"
+                if let (open, close) = Self.displayDelimiters(token) {
+                    // A destination outside the display would land on the preceding line.
+                    let pin = token.start == at ? marker : ""
+                    result += "\\LeafAdd{\(open)\(pin)\(start)".utf8
+                    result += token.bytes.dropFirst(open.utf8.count).dropLast(close.utf8.count)
+                    result += "\(end)\(close)}".utf8
+                } else {
+                    result += "\(start)\\LeafAdd{".utf8
+                    result += token.bytes
+                    result += "}\(end)".utf8
+                }
                 cursor = token.end
-                visible = true
             }
-            if !visible { result += #"\LeafMark{}"#.utf8 }
+            changes.append(change)
+            if change.removed == nil && change.additionLines.isEmpty { result += #"\LeafMark{}"#.utf8 }
         }
         result += now.bytes[cursor...]
         return Marked(text: String(decoding: result, as: UTF8.self), changes: changes, inputs: now.inputs)
@@ -93,29 +140,52 @@ struct SourceDiff {
 
     private static func deletion(_ token: TeXTokens.Token) -> String? {
         switch token.kind {
-        case .opaque, .alignment, .structural, .reference: return nil
+        case .opaque, .structural, .reference: return nil
         default: break
         }
-        var value = token.text
+        var value = token.comparisonText
+        if token.kind == .display || token.kind == .alignment {
+            // Labels belong to the current equation only.
+            value = value.replacingOccurrences(of: #"\\label\s*\{[^{}]*\}"#, with: "", options: .regularExpression)
+        }
         if token.kind != .word {
             // Never replay labels, writes, comments or nested structural commands.
             guard !value.contains("%"), !value.contains("#"),
                   !["\\label", "\\input", "\\include", "\\write", "\\cite", "\\verb", "\\footnote",
-                    "\\begin{align", "\\end{document}"].contains(where: value.contains) else { return nil }
+                    "\\end{document}"].contains(where: value.contains) else { return nil }
             value = value.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        }
+        if token.kind == .alignment {
+            // Use an inner math environment so & and row breaks stay inside
+            // the saved box. Never replay counters, tags or page breaks.
+            guard !value.contains("\\tag"), !value.contains("\\intertext") else { return nil }
+            for env in ["align", "align*", "gather", "gather*"] {
+                let open = "\\begin{\(env)}", close = "\\end{\(env)}"
+                guard value.hasPrefix(open), value.hasSuffix(close) else { continue }
+                let inner = env.hasPrefix("align") ? "aligned" : "gathered"
+                let body = value.dropFirst(open.count).dropLast(close.count)
+                return "$\\begin{\(inner)}\(body)\\end{\(inner)}$"
+            }
+            return nil
         }
         if token.kind == .display {
             // Replaying the original environment could increment the equation counter.
             // Typeset just the body, once, in an unnumbered display.
             guard !value.contains("\\tag") else { return nil }
-            for (open, close) in [(#"\["#, #"\]"#), ("$$", "$$"), (#"\begin{equation}"#, #"\end{equation}"#),
-                                  (#"\begin{equation*}"#, #"\end{equation*}"#), (#"\begin{displaymath}"#, #"\end{displaymath}"#)]
-            where value.hasPrefix(open) && value.hasSuffix(close) {
-                return "\\LeafDisplay{\(value.dropFirst(open.count).dropLast(close.count))}"
-            }
-            return nil
+            guard let (open, close) = displayDelimiters(token) else { return nil }
+            return "$\\displaystyle \(value.dropFirst(open.count).dropLast(close.count))$"
         }
-        return "\\LeafDel{\(value)}"
+        return value
+    }
+
+    private static func displayDelimiters(_ token: TeXTokens.Token) -> (String, String)? {
+        guard token.kind == .display else { return nil }
+        for (open, close) in [(#"\["#, #"\]"#), ("$$", "$$"), (#"\begin{equation}"#, #"\end{equation}"#),
+                                  (#"\begin{equation*}"#, #"\end{equation*}"#), (#"\begin{displaymath}"#, #"\end{displaymath}"#)]
+        where token.text.hasPrefix(open) && token.text.hasSuffix(close) {
+            return (open, close)
+        }
+        return nil
     }
 
     /// One replacement, in the PREVIOUS hidden buffer's UTF-16 coordinates. Do not cut
@@ -139,7 +209,13 @@ struct SourceDiff {
     private typealias Edit = (Range<Int>, Range<Int>)
 
     private static func edits(_ a: [TeXTokens.Token], _ b: [TeXTokens.Token], depth: Int = 0) -> [Edit] {
-        func equal(_ x: Int, _ y: Int) -> Bool { a[x].bytes.elementsEqual(b[y].bytes) }
+        func equal(_ x: Int, _ y: Int) -> Bool {
+            let lhs = a[x], rhs = b[y]
+            if lhs.bytes.elementsEqual(rhs.bytes) { return true }
+            guard lhs.kind == rhs.kind, lhs.kind != .word,
+                  lhs.bytes.contains(37) || rhs.bytes.contains(37) else { return false }
+            return lhs.comparisonText == rhs.comparisonText
+        }
         var start = 0, m = a.count, n = b.count
         while start < min(m, n) && equal(start, start) { start += 1 }
         while start < min(m, n) && equal(m - 1, n - 1) {

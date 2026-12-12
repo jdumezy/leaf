@@ -17,6 +17,7 @@ extension VellumView {
         let visible = visibleArea
         let shown = columns.pages(in: visible)
         reportVisiblePages(shown)
+        drawDiff()
         let near = max(0, shown.lowerBound - Self.neighbours)..<min(pages.count, shown.upperBound + Self.neighbours)
         let thumbs = max(0, shown.lowerBound - 30)..<min(pages.count, shown.upperBound + 30)
         let settling = isSettling

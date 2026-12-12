@@ -11,6 +11,13 @@ struct TeXTokens {
         var start: Int { bytes.startIndex }
         var end: Int { bytes.endIndex }
         var text: String { String(decoding: bytes, as: UTF8.self) }
+
+        // A comment inserted inside a multiline command or equation is
+        // inside a single token. Compare without it, keeping real byte offsets.
+        var comparisonText: String {
+            guard bytes.contains(37) else { return text }
+            return text.replacingOccurrences(of: #"(?m)^[ \t]*% COMMENT:[^\n]*\n"#, with: "", options: .regularExpression)
+        }
     }
 
     let bytes: [UInt8]
@@ -45,11 +52,15 @@ struct TeXTokens {
                 hasBody = true
                 continue
             }
+            // A standalone comment is trivia, even between two added words.
+            // Retain its bytes and line in the marked buffer for SyncTeX.
+            if bytes[start] == 37 {
+                if i == bytes.count { end = start; return }
+                continue
+            }
             if hasBody { tokens.append(Token(bytes: bytes[start..<i], line: first, kind: kind)) }
         }
         end = i
-        // At EOF append deletions before a trailing comment, never in it.
-        if let last = tokens.last, last.bytes.first == 37, last.end == end { end = last.start }
     }
 
     private func space(_ b: UInt8) -> Bool { b == 32 || b == 10 || b == 9 || b == 13 }

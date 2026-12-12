@@ -12,7 +12,28 @@ final class PDFComparison {
     private(set) var status = ""
     private(set) var failed = false
     private(set) var current: Int?
-    private(set) var changes: [(file: URL, change: SourceDiff.Change)] = []
+    struct Locations {
+        let changes: [(file: URL, change: SourceDiff.Change)]
+
+        /// The PDF supplies opaque IDs only. Resolve files exclusively from the
+        /// project's real buffers, never a path embedded in a PDF or a staged copy.
+        func removalAnchor(_ name: String) -> PDFTextAnchor? {
+            guard let (file, change) = changes.first(where: { $0.change.destination == name }),
+                  let text = change.removed else { return nil }
+            return PDFTextAnchor(page: 0, x: 0, y: 0, text: text, source: .init(file: file, line: change.line))
+        }
+
+        func additionSource(_ span: String) -> PDFTextAnchor.Source? {
+            guard let dot = span.lastIndex(of: "."), let token = Int(span[span.index(after: dot)...]),
+                  let (file, change) = changes.first(where: { $0.change.destination == span[..<dot] }),
+                  change.additionLines.indices.contains(token) else { return nil }
+            return .init(file: file, line: change.additionLines[token])
+        }
+    }
+
+    private(set) var locations = Locations(changes: [])
+    var changes: [(file: URL, change: SourceDiff.Change)] { locations.changes }
+    private(set) var removals: [String: Removal] = [:]
     var active: Bool { enabled && commit != nil }
     var label: String { previous ? "HEAD^" : "HEAD" }
 
@@ -73,7 +94,8 @@ final class PDFComparison {
         current = nil
         marked = [:]
         diffs = [:]
-        changes = []
+        locations = Locations(changes: [])
+        removals = [:]
         guard wasMarked, let model else { return }
         model.live.stop()
         if let pdf = model.compiler.pdfURL { model.show(pdf) } else { model.displayedPDF = nil }
@@ -87,6 +109,10 @@ final class PDFComparison {
         refresh()
     }
 
+    func selectedRemoval(_ name: String) {
+        current = changes.firstIndex { $0.change.destination == name }
+    }
+
     func navigate(backwards: Bool) {
         guard let model, !changes.isEmpty else { return }
         let count = changes.count
@@ -95,24 +121,16 @@ final class PDFComparison {
         let (file, change) = changes[index]
         if model.layout != .split { model.layout = .split }
         model.reveal(file: file, line: change.line, column: change.column)
-        let url = model.displayedPDF?.url, sync = model.syncPDF
+        let sync = model.syncPDF
         let input = model.syncInput(file)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let target = url.flatMap { PDFComparison.destination(change.destination, in: $0) }
-                ?? sync.flatMap { SyncTeX.forward(pdf: $0, file: input, line: change.line, column: change.column) }
+            let fallback = sync.flatMap { SyncTeX.forward(pdf: $0, file: input, line: change.line, column: change.column) }
             DispatchQueue.main.async { [weak self] in
-                guard self?.current == index, let target else { return }
-                self?.model?.pdfSyncTarget = target
+                guard let self, self.current == index, self.changes[index].change == change else { return }
+                self.model?.pdfSyncTarget = PDFSyncTarget(page: fallback?.page ?? 0, rect: fallback?.rect ?? .zero,
+                                                          destination: change.destination)
             }
         }
-    }
-
-    private static func destination(_ name: String, in url: URL) -> PDFSyncTarget? {
-        guard let pdf = CGPDFDocument(url as CFURL),
-              let (index, point) = PageLink.position(of: name, in: pdf),
-              let box = pdf.page(at: index + 1)?.getBoxRect(.mediaBox) else { return nil }
-        let rect = CGRect(x: point.x - box.minX, y: box.maxY - point.y, width: 40, height: 12)
-        return PDFSyncTarget(page: index + 1, rect: rect)
     }
 
     private func watch(_ repo: GitSnapshot) {
@@ -208,7 +226,11 @@ final class PDFComparison {
         for file in marked.keys.sorted(by: { $0.path < $1.path }) where !excluded.contains(file) {
             visit(file, preamble: false)
         }
-        changes = ordered.filter { !excluded.contains($0.file) }
+        locations = Locations(changes: ordered.filter { !excluded.contains($0.file) })
+        removals = Dictionary(uniqueKeysWithValues: changes.compactMap { _, change in
+            guard let text = change.removed else { return nil }
+            return (change.destination, Removal(text: text, formula: change.formula))
+        })
         if let current, !changes.indices.contains(current) { self.current = nil }
     }
 

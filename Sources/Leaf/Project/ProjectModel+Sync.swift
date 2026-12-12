@@ -37,11 +37,13 @@ extension ProjectModel {
 
     /// Adds `% COMMENT: …` above the source line of the text selected in the PDF.
     func addComment(_ note: String, at anchor: PDFTextAnchor) {
-        guard let pdf = syncPDF else { return }
-        let note = note.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
-        guard !note.isEmpty else { return }
-        let quote = Self.commentQuote(anchor.text)
-        let line = quote.isEmpty ? "% COMMENT: \(note)" : "% COMMENT: \(note) (on “\(quote)”)"
+        guard let line = Self.commentLine(note, on: anchor.text) else { return }
+        if let source = anchor.source {
+            if layout == .pdf { layout = .split }
+            reveal(file: source.file, line: source.line, insertAbove: line)
+            return
+        }
+        guard let pdf = syncPDF, anchor.page > 0 else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = SyncTeX.backward(pdf: pdf, page: anchor.page, x: anchor.x, y: anchor.y)
             DispatchQueue.main.async {
@@ -53,6 +55,13 @@ extension ProjectModel {
                 self.reveal(file: self.originalFile(file), line: sourceLine, insertAbove: line)
             }
         }
+    }
+
+    static func commentLine(_ note: String, on text: String) -> String? {
+        let note = note.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).joined(separator: " ")
+        guard !note.isEmpty else { return nil }
+        let quote = commentQuote(text)
+        return quote.isEmpty ? "% COMMENT: \(note)" : "% COMMENT: \(note) (on “\(quote)”)"
     }
 
     /// The commented text as quoted in the % COMMENT line: whole if short, else its first and

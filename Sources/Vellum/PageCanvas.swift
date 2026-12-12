@@ -54,6 +54,7 @@ final class PageCanvas: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard let owner else { return }
+        owner.dismissRemoval()
         window?.makeFirstResponder(self)
         let p = convert(event.locationInWindow, from: nil)
         // Double-click or ⌘-click jumps to the source. Links work on single click.

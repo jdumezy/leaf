@@ -17,12 +17,48 @@ public final class SourcePage: @unchecked Sendable {
     public let mediaBox: CGRect
     public let cropBox: CGRect
     public let rotation: Int
+    let anchors: [String: CGPoint]
+
+    var removalID: String? {
+        guard let cut = anchors.keys.first(where: { $0.hasPrefix("leaf.cut.") }),
+              let part = cut.lastIndex(of: ".") else { return nil }
+        return String(cut[..<part].dropFirst("leaf.cut.".count))
+    }
+
+    var isRemoval: Bool {
+        if removalID != nil { return true }
+        // Sprig's single-page PDF may have lost the document's name tree.
+        guard let dict = pdf?.dictionary else { return false }
+        var hidden: CGPDFBoolean = 0
+        return CGPDFDictionaryGetBoolean(dict, "LeafRemoval", &hidden) && hidden != 0
+    }
+
+    /// The first selected glyph in a blue span identifies its real source line.
+    func addition(at point: CGPoint) -> String? {
+        var best: (String, CGFloat)?
+        for (key, start) in anchors where key.hasSuffix(".s") {
+            let span = String(key.dropLast(2))
+            guard let end = anchors[span + ".e"] else { continue }
+            let dy = start.y - point.y
+            if abs(start.y - end.y) < 1 {
+                guard point.x >= start.x - 1, point.x <= end.x + 1, (-10...3).contains(dy) else { continue }
+            } else {
+                guard point.y <= start.y + 10, point.y >= end.y - 3,
+                      point.y < start.y - 3 || point.x >= start.x - 1,
+                      point.y > end.y + 10 || point.x <= end.x + 1 else { continue }
+            }
+            let score = abs(dy + 3)
+            if best == nil || score < best!.1 { best = (span, score) }
+        }
+        return best?.0
+    }
 
     private let lock = NSLock()
     private var _text: PageText?
     private var _links: [PageLink]?
 
-    public init?(document: CGPDFDocument, number: Int, fingerprint: Int? = nil) {
+    public init?(document: CGPDFDocument, number: Int, fingerprint: Int? = nil, anchors: [String: CGPoint] = [:]) {
+        self.anchors = anchors
         guard let page = document.page(at: number) else { return nil }
         pdf = page
         self.document = document
@@ -40,6 +76,7 @@ public final class SourcePage: @unchecked Sendable {
         document = nil
         self.number = number
         self.list = list
+        anchors = list.anchors
         fingerprint = list.fingerprint
         mediaBox = CGRect(origin: .zero, size: list.size)
         cropBox = mediaBox
@@ -90,8 +127,22 @@ public final class VellumDocument: @unchecked Sendable {
     public let pages: [SourcePage]
     public let pdf: CGPDFDocument?
 
-    public init(pages: [SourcePage], pdf: CGPDFDocument? = nil) {
+    // Only the callout renderer sees appended pages. All other clients,
+    // including reading mode, Find and selection, iterate the visible pages.
+    let removals: [String: [SourcePage]]
+
+    public convenience init(pages: [SourcePage], pdf: CGPDFDocument? = nil) {
+        let visible = pages.prefix { !$0.isRemoval }
+        var cuts: [String: [SourcePage]] = [:]
+        for page in pages.dropFirst(visible.count) {
+            if let id = page.removalID { cuts[id, default: []].append(page) }
+        }
+        self.init(visible: Array(visible), pdf: pdf, removals: cuts)
+    }
+
+    private init(visible pages: [SourcePage], pdf: CGPDFDocument?, removals: [String: [SourcePage]]) {
         self.pages = pages
+        self.removals = removals
         self.pdf = pdf
     }
 
@@ -100,9 +151,11 @@ public final class VellumDocument: @unchecked Sendable {
         guard let provider = CGDataProvider(data: data as CFData), let pdf = CGPDFDocument(provider),
               pdf.numberOfPages > 0 else { return nil }
         var pages: [SourcePage] = []
+        let anchors = PageLink.comparisonAnchors(pdf)
         pages.reserveCapacity(pdf.numberOfPages)
         for n in 1...pdf.numberOfPages {
-            guard let page = SourcePage(document: pdf, number: n) else { return nil }
+            guard let dict = pdf.page(at: n)?.dictionary,
+                  let page = SourcePage(document: pdf, number: n, anchors: anchors[dict] ?? [:]) else { return nil }
             pages.append(page)
         }
         self.init(pages: pages, pdf: pdf)
@@ -117,9 +170,10 @@ public final class VellumDocument: @unchecked Sendable {
 
     /// This document with page `index` (0-based) replaced.
     public func replacing(_ index: Int, with page: SourcePage) -> VellumDocument {
+        guard !page.isRemoval else { return self }
         var pages = self.pages
         pages[index] = page
-        return VellumDocument(pages: pages, pdf: pdf)
+        return VellumDocument(visible: pages, pdf: pdf, removals: removals)
     }
 
     /// Indices of pages of `new` that differ from this document's (by fingerprint, position by position),

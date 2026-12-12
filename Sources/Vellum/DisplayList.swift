@@ -5,10 +5,11 @@ import Foundation
 /// page coordinates (points, origin at the bottom-left), grouped into lines with content hashes.
 /// Binary format (docs/page-display-list-v1.md; LDL0 and LDL1 are both read), little-endian:
 ///
-///     "LDL0" u16 0 | "LDL1" u16 1,  u16 flags (1: needs the PDF, 2: vector state), f32 width f32 height
+///     "LDL0" u16 0 | "LDL1" u16 1,  u16 flags (1: needs the PDF, 2: vector state, 4: anchors), f32 width f32 height
 ///     u32 nlines, LINE × nlines   (f32 x0 y0 x1 y1, u64 hash, u16 file, u32 line, u32 firstOp, u32 opCount)
 ///     u32 nops,   OP × nops       (u8 tag, fields)
 ///     u32 string pool length, pool (UTF-8)
+///     if flags & 4: u32 count, then (u16 byte count, UTF-8 name, f32 x, f32 y) per anchor
 public final class DisplayList: @unchecked Sendable {
     public struct Line: Equatable, Sendable {
         public var box: CGRect
@@ -70,12 +71,16 @@ public final class DisplayList: @unchecked Sendable {
     /// v1 pages whose vector commands carry state from op to op (save/restore, clips, colours):
     /// drawn whole, in order. (Glyph runs with matrices alone, e.g. font expansion, carry none.)
     public let vector: Bool
+    /// Non-painting destinations in page space. They do not affect damage or fingerprints.
+    public let anchors: [String: CGPoint]
     public let lines: [Line]
     public let ops: [Op]
     /// The font table the page refers to (shared by the pages of a session).
     public let fonts: FontTable
 
-    public init(size: CGSize, fallback: Bool = false, vector: Bool = false, lines: [Line], ops: [Op], fonts: FontTable) {
+    public init(size: CGSize, fallback: Bool = false, vector: Bool = false, lines: [Line], ops: [Op], fonts: FontTable,
+                anchors: [String: CGPoint] = [:]) {
+        self.anchors = anchors
         self.size = size
         self.fallback = fallback
         self.vector = vector || ops.contains { if case .vector = $0 { return true } else { return false } }

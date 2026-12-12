@@ -131,17 +131,60 @@ public struct PageLink: @unchecked Sendable {
         return nil
     }
 
+    /// Index Compare destinations once, off the main thread. A replacement can
+    /// contain thousands of blue words, each with a start and end destination.
+    static func comparisonAnchors(_ document: CGPDFDocument) -> [CGPDFDictionaryRef: [String: CGPoint]] {
+        var names: CGPDFDictionaryRef?, dests: CGPDFDictionaryRef?
+        guard let catalog = document.catalog,
+              CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
+              CGPDFDictionaryGetDictionary(names, "Dests", &dests), let dests else { return [:] }
+        var result: [CGPDFDictionaryRef: [String: CGPoint]] = [:]
+        var seen = Set<CGPDFDictionaryRef>()
+        func visit(_ node: CGPDFDictionaryRef, _ depth: Int) {
+            guard depth < 32, seen.insert(node).inserted else { return }
+            var entries: CGPDFArrayRef?, kids: CGPDFArrayRef?
+            if CGPDFDictionaryGetArray(node, "Names", &entries), let entries {
+                for i in stride(from: 1, to: CGPDFArrayGetCount(entries), by: 2) {
+                    var key: CGPDFObjectRef?, value: CGPDFObjectRef?
+                    guard CGPDFArrayGetObject(entries, i - 1, &key), let key,
+                          let name = PDFObjects.nameOrString(key), name.hasPrefix("leaf."),
+                          CGPDFArrayGetObject(entries, i, &value), let value,
+                          let (page, point) = xyz(value) else { continue }
+                    result[page, default: [:]][name] = point
+                }
+            }
+            if CGPDFDictionaryGetArray(node, "Kids", &kids), let kids {
+                for i in 0..<CGPDFArrayGetCount(kids) {
+                    var kid: CGPDFDictionaryRef?
+                    if CGPDFArrayGetDictionary(kids, i, &kid), let kid { visit(kid, depth + 1) }
+                }
+            }
+        }
+        visit(dests, 0)
+        return result
+    }
+
     /// The exact location of a named XYZ destination, including its column.
     public static func position(of name: String, in document: CGPDFDocument) -> (page: Int, point: CGPoint)? {
-        guard var object = named(name, in: document) else { return nil }
+        guard let object = named(name, in: document), let (dict, point) = xyz(object),
+              let index = pageIndex(of: dict, in: document) else { return nil }
+        return (index, point)
+    }
+
+    private static func xyz(_ value: CGPDFObjectRef) -> (CGPDFDictionaryRef, CGPoint)? {
+        var object = value
         var dict: CGPDFDictionaryRef?
         if CGPDFObjectGetValue(object, .dictionary, &dict), let dict, let d = PDFObjects.object(dict, "D") {
             object = d
         }
         var array: CGPDFArrayRef?
-        var left: CGPDFReal = 0
+        var left: CGPDFReal = 0, top: CGPDFReal = 0
+        var page: CGPDFDictionaryRef?
+        var kind: UnsafePointer<CChar>?
         guard CGPDFObjectGetValue(object, .array, &array), let array,
-              case .page(let page, let top?) = explicit(array, in: document),
+              CGPDFArrayGetDictionary(array, 0, &page), let page,
+              CGPDFArrayGetName(array, 1, &kind), let kind, String(cString: kind) == "XYZ",
+              CGPDFArrayGetNumber(array, 3, &top),
               CGPDFArrayGetNumber(array, 2, &left) else { return nil }
         return (page, CGPoint(x: left, y: top))
     }

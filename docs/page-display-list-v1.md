@@ -20,12 +20,17 @@ magic   "LDL1"            4 bytes       ("LDL0" for a v0.1 page: version 0, no o
 version u16 = 1
 flags   u16               bit0: the page also needs its PDF (fallback; never shown from the list)
                           bit1: vector state; draw every op, in order (no partial redraw)
+                          bit2: Compare destinations follow the string pool
 width   f32, height f32
 nlines  u32, LINE × nlines            unchanged
 nops    u32, OP × nops                tags 1–5 unchanged, plus 6 and 7
 strings u32 byte length, pool         unchanged
+anchors if bit2 is set, u32 count followed by count records
+        u16 byte length, UTF-8 destination name, f32 x, f32 y
 ```
-A writer uses "LDL1" only when the page has op 6 or 7; other pages stay "LDL0" byte for byte.
+Compare destinations are optional in both LDL0 and LDL1.
+Their coordinates are in page space and they do not affect line hashes or rendered pixels.
+A writer uses "LDL1" only when the page has op 6 or 7.
 A reader rejects ops 6 and 7 in an "LDL0" file, unknown tags, and unknown vector command codes.
 
 ### OP 6 `GLYPHS_MATRIX`

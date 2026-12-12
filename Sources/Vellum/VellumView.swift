@@ -1,9 +1,6 @@
 import AppKit
 import QuartzCore
 
-import AppKit
-import QuartzCore
-
 /// A click meant for the source (double-click or ⌘-click): the original page (0-based), the point
 /// on it in PDF points from its top-left (as SyncTeX wants), and the word under the pointer.
 public struct SourceClick: Equatable, Sendable {
@@ -24,6 +21,7 @@ public struct VellumSelection: Equatable, Sendable {
     public var x: Double
     public var y: Double
     public var text: String
+    public var addition: String?
 }
 
 /// Vellum's PDF view. Pages are rendered off the main thread by CoreGraphics into
@@ -44,6 +42,9 @@ public final class VellumView: NSView {
     public var onVisiblePages: ((ClosedRange<Int>?) -> Void)?
     /// The Find menu reached the PDF (⌘F, ⌘G, ⇧⌘G): the NSTextFinder action tag.
     public var onFindRequest: ((NSTextFinder.Action) -> Void)?
+    public var onRemovalSelected: ((String) -> Void)?
+    public var onRemovalComment: ((String) -> Void)?
+    let comparison = DiffState()
     var findResults: [FindResult] = []
     var findCurrent: Int?
 
@@ -180,6 +181,13 @@ public final class VellumView: NSView {
     }
 
     private func modelLoad(_ doc: VellumDocument, keepPosition: Bool, completion: (() -> Void)?) {
+        // Marker placement needs the neighbouring ink. Extract it on the
+        // model queue, never while handling a scroll on the main thread.
+        if !doc.removals.isEmpty {
+            for page in doc.pages where page.anchors.keys.contains(where: { doc.removals[$0] != nil }) {
+                _ = page.text
+            }
+        }
         modelDocument = doc
         modelImages.removeAll()
         let display = displayPages(doc, reading: modelReading)
@@ -239,17 +247,18 @@ public final class VellumView: NSView {
             guard let self else { return }
             let t0 = CACurrentMediaTime()
             guard let current = self.modelDocument, page >= 1, page <= current.pages.count,
-                  let source = make(self.modelFonts) else {
+                  let source = make(self.modelFonts), !source.isRemoval else {
                 DispatchQueue.main.async { completion?(false) }
                 return
             }
+            if !source.anchors.isEmpty { _ = source.text }
             let parse = CACurrentMediaTime() - t0
             let old = current.pages[index]
             // The edit didn't change how this page looks: nothing to redraw. Its lines may still
             // have moved in the source (a line inserted above) or its links changed: the new
             // page replaces the old one without a render (images are keyed by fingerprint).
             if source.fingerprint != 0, old.fingerprint == source.fingerprint {
-                if old.list?.lines == source.list?.lines, old.list?.linkOps == source.list?.linkOps {
+                if old.anchors == source.anchors, old.list?.lines == source.list?.lines, old.list?.linkOps == source.list?.linkOps {
                     DispatchQueue.main.async { completion?(false) }
                     return
                 }

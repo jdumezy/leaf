@@ -13,8 +13,8 @@ final class SourceDiffTests: XCTestCase {
         let result = mark("A red fox.\nOne green cat.", "A blue fox.\nOne black cat.")
         XCTAssertEqual(result.changes.map(\.line), [0, 1])
         XCTAssertEqual(result.changes.map(\.column), [2, 4])
-        XCTAssertTrue(result.text.contains(#"\LeafDel{red} \LeafAdd{blue} fox."#))
-        XCTAssertTrue(result.text.contains(#"\LeafDel{green} \LeafAdd{black} cat."#))
+        XCTAssertTrue(result.text.contains(#"\LeafDel{leaf.test.1}{red}\LeafAt{leaf.test.1.0.s}\LeafAdd{blue}\LeafAt{leaf.test.1.0.e} fox."#))
+        XCTAssertTrue(result.text.contains(#"\LeafDel{leaf.test.5}{green}\LeafAt{leaf.test.5.0.s}\LeafAdd{black}\LeafAt{leaf.test.5.0.e} cat."#))
         XCTAssertTrue(mark("one two", "one\n  two").changes.isEmpty)
         XCTAssertEqual(mark("one two", "one new two").changes.count, 1)
     }
@@ -23,7 +23,7 @@ final class SourceDiffTests: XCTestCase {
         let before = #"A \textbf{one \emph{two} \{x\}} end"#
         let after = #"A \textbf{one \emph{three} \{x\}} end"#
         let result = mark(before, after)
-        XCTAssertTrue(result.text.contains(#"\LeafDel{\textbf{one \emph{two} \{x\}}}"#))
+        XCTAssertTrue(result.text.contains(#"\LeafDel{leaf.test.1}{\textbf{one \emph{two} \{x\}}}"#))
         XCTAssertTrue(result.text.contains(#"\LeafAdd{\textbf{one \emph{three} \{x\}}}"#))
         XCTAssertEqual(result.changes.count, 1)
     }
@@ -32,12 +32,13 @@ final class SourceDiffTests: XCTestCase {
         for formula in [#"$\|a\|_\infty$"#, #"\(\Delta^{-1}\)"#, #"\[\lfloor\Delta\cdot\tau^{-1}(z)\rceil\]"#,
                         #"$$\frac{a}{b}$$"#, #"\begin{equation}\Delta^{-1}\end{equation}"#] {
             let result = mark(#"$x$"#, formula)
-            XCTAssertTrue(result.text.contains("\\LeafAdd{\(formula)}"))
-            XCTAssertTrue(result.text.contains(#"\LeafDel{$x$}"#))
+            let unpinned = result.text.replacingOccurrences(of: #"\\LeafAt\{[^}]+\}"#, with: "", options: .regularExpression)
+            XCTAssertTrue(unpinned.contains("\\LeafAdd{\(formula)}"))
+            XCTAssertTrue(result.text.contains(#"\LeafDel{leaf.test.0}{$x$}"#))
             XCTAssertEqual(mark(formula, formula).text, formula)
         }
         let display = mark("\\[\nx^2\n\\]", #"\[x^3\]"#)
-        XCTAssertTrue(display.text.contains(#"\LeafDisplay{ x^2 }"#))
+        XCTAssertTrue(display.text.contains(#"\LeafDel{leaf.test.0}{$\displaystyle  x^2 $}"#))
     }
 
     func testProtectedArguments() {
@@ -67,12 +68,13 @@ final class SourceDiffTests: XCTestCase {
     func testTablesAndAlign() {
         let table = #"\begin{tabular}{ll}a & old \\ c & d \\\end{tabular}"#
         let changed = mark(table, table.replacingOccurrences(of: "old", with: "new"))
-        XCTAssertTrue(changed.text.contains(#"\LeafDel{old} \LeafAdd{new} \\ c & d"#))
+        XCTAssertTrue(changed.text.contains(#"\LeafDel{leaf.test.3}{old}\LeafAt{leaf.test.3.0.s}\LeafAdd{new}\LeafAt{leaf.test.3.0.e} \\ c & d"#))
         XCTAssertEqual(changed.changes.count, 1)
         let alignment = #"\begin{align*}x &= y \\ z &= w\end{align*}"#
         let output = mark(alignment.replacingOccurrences(of: "y", with: "u"), alignment)
         XCTAssertTrue(output.text.contains("\\LeafAdd{\(alignment)}"))
-        XCTAssertFalse(output.text.contains(#"\LeafDel"#))
+        XCTAssertTrue(output.text.contains(#"\LeafDel{leaf.test.0}{$\begin{aligned}x &= u \\ z &= w\end{aligned}$}"#))
+        XCTAssertTrue(output.changes[0].formula)
     }
 
     func testMainAndDeletedParagraph() {
@@ -81,12 +83,12 @@ final class SourceDiffTests: XCTestCase {
         let old = pre.replacingOccurrences(of: "article", with: "book") + "Old words\nand more.\n\n" + post
         let result = mark(old, pre + post, main: true)
         XCTAssertTrue(result.text.hasPrefix(SourceDiff.preamble + pre))
-        XCTAssertTrue(result.text.contains(#"\LeafDel{words} \LeafDel{and}"#))
+        XCTAssertTrue(result.text.contains(#"\LeafDel{leaf.test.0}{Old words and more.}"#))
         XCTAssertEqual(result.changes.map(\.line), [4])
         XCTAssertTrue(result.text.hasSuffix(post))
         XCTAssertEqual(result.inputs.first?.preamble, true)
-        XCTAssertTrue(SourceDiff.preamble.contains("[normalem]"))
-        XCTAssertTrue(SourceDiff.preamble.contains(#"\uwave"#))
+        XCTAssertTrue(SourceDiff.preamble.contains("enddocument/afterlastpage"))
+        XCTAssertFalse(SourceDiff.preamble.contains(#"\uwave"#))
     }
 
     func testLargeDeletionsStayLocal() {
@@ -101,7 +103,7 @@ final class SourceDiffTests: XCTestCase {
         XCTAssertEqual(result.text, #"\documentclass{article}"#)
         let tail = mark("before % note\nremoved", "before % note")
         XCTAssertTrue(tail.text.hasSuffix("% note"))
-        XCTAssertTrue(tail.text.contains(#"\LeafDel{removed}"#))
+        XCTAssertTrue(tail.text.contains(#"\LeafDel{leaf.test.1}{removed}"#))
     }
 
     func testCoarseRetryOnlyAffectsOneRegion() {
@@ -109,7 +111,58 @@ final class SourceDiffTests: XCTestCase {
         let retry = diff.mark("better\nshared\nnew", coarse: [0])
         XCTAssertTrue(retry.text.contains(#"\LeafMark{}better"#))
         XCTAssertFalse(retry.text.contains("bad"))
-        XCTAssertTrue(retry.text.contains(#"\LeafDel{old} \LeafAdd{new}"#))
+        XCTAssertTrue(retry.text.contains(#"\LeafDel{leaf.f.2}{old}\LeafAt{leaf.f.2.0.s}\LeafAdd{new}"#))
+    }
+
+    func testComparisonCommentLocations() throws {
+        let file = URL(fileURLWithPath: "/paper/chap/intro.tex")
+        let head = "Unchanged.\nOld passage here.\nNext."
+        let current = "Unchanged.\nBlue\nwords here.\nNext."
+        let doc = mark(head, current)
+        let locations = PDFComparison.Locations(changes: doc.changes.map { (file, $0) })
+        let removed = try XCTUnwrap(locations.removalAnchor("leaf.test.2"))
+        XCTAssertEqual(removed.text, "Old passage")
+        XCTAssertNil(locations.additionSource("leaf.test.2.99"))
+        let blue = try XCTUnwrap(locations.additionSource("leaf.test.2.1"))
+        for (source, quote, line) in [(try XCTUnwrap(removed.source), removed.text, 1), (blue, "words", 2)] {
+            XCTAssertEqual(source.file, file)
+            XCTAssertEqual(source.line, line)
+            let comment = try XCTUnwrap(ProjectModel.commentLine("Review\nthis", on: quote))
+            XCTAssertEqual(comment, "% COMMENT: Review this (on “\(quote)”)")
+            var lines = current.components(separatedBy: "\n")
+            lines.insert(comment, at: source.line)
+            let edited = mark(head, lines.joined(separator: "\n"))
+            XCTAssertEqual(edited.changes.count, 1)
+            XCTAssertEqual(edited.changes.first?.removed, removed.text)
+            XCTAssertEqual(edited.changes.first?.additionLines.last, 3)
+            XCTAssertEqual(edited.text.components(separatedBy: "\n")[line], comment)
+        }
+        XCTAssertTrue(mark(head, "% COMMENT: Good\n" + head).changes.isEmpty)
+    }
+
+    func testPureRemovalsLeaveNoSpacerAndKeepLineNumbers() throws {
+        let before = "A deleted phrase, then\n\\[x^2\\]\n\nNext."
+        let doc = mark(before, "A, then\n\nNext.")
+        XCTAssertEqual(doc.changes.map(\.line), [0, 2])
+        XCTAssertEqual(doc.changes.compactMap(\.removed), ["deleted phrase", #"\[x^2\]"#])
+        XCTAssertEqual(doc.changes.last?.formula, true)
+        XCTAssertTrue(doc.text.contains("{deleted phrase}, then"))
+        XCTAssertFalse(doc.text.contains(#"\LeafMark"#))
+        XCTAssertFalse(doc.text.contains(#"\LeafAdd"#))
+    }
+
+    func testMarkersSurviveUnrelatedEditsAndComments() throws {
+        let diff = SourceDiff(head: "A first and a last", main: false, id: "chapter")
+        let old = diff.mark("A first and a replacement")
+        let next = diff.mark("A change and a replacement")
+        XCTAssertEqual(old.changes.last?.destination, next.changes.last?.destination)
+        let edit = try XCTUnwrap(SourceDiff.replacement(from: old.text, to: next.text))
+        XCTAssertFalse(edit.text.contains("replacement"))
+        let formula = "\\begin{equation}\na=b\\label{eq:a}\n\\end{equation}"
+        XCTAssertTrue(mark(formula, formula.replacingOccurrences(of: "a=b", with: "% COMMENT: Check\na=b")).changes.isEmpty)
+        let deleted = mark(formula, "Next.")
+        XCTAssertTrue(deleted.text.contains(#"$\displaystyle  a=b $"#))
+        XCTAssertFalse(deleted.text.contains(#"\label"#))
     }
 
     func testIncrementalEditAndUnicode() throws {

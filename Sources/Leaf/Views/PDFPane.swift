@@ -2,11 +2,17 @@ import SwiftUI
 import Vellum
 
 /// Text selected in the PDF, located on the original PDF: 1-based page, point from the top.
-struct PDFTextAnchor: Equatable {
+struct PDFTextAnchor: Hashable, Identifiable {
+    struct Source: Hashable {
+        let file: URL
+        let line: Int
+    }
+    var id: Self { self }
     var page: Int
     var x: Double
     var y: Double
     var text: String
+    var source: Source?
 }
 
 /// A forward-search target in the PDF (page is 1-based, rect in PDF page coordinates).
@@ -14,6 +20,7 @@ struct PDFSyncTarget: Equatable {
     let id = UUID()
     var page: Int
     var rect: CGRect
+    var destination: String?
 }
 
 enum SyncTeX {
@@ -73,6 +80,7 @@ struct PDFPane: View {
     @Environment(\.colorScheme) private var colorScheme
     /// Where the PDF selection ends, in the pane's coordinates (top-left origin).
     @State private var selectionRect: CGRect?
+    @State private var removal: PDFTextAnchor?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -89,7 +97,9 @@ struct PDFPane: View {
                 let dark = model.pdfDarkPages ?? (colorScheme == .dark)
                 let reading = model.pdfReadingMode
                 VellumPane(url: shown.url, generation: shown.generation, livePage: model.live.pageUpdate,
-                           dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
+                           comparison: model.comparison, onRemovalComment: { name in
+                               removal = model.comparison.locations.removalAnchor(name)
+                           }, dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
                            fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { click in
                     if let file = click.sourceFile, let line = click.sourceLine {
                         model.syncFromSource(file: file, line: line, word: click.word)
@@ -122,6 +132,9 @@ struct PDFPane: View {
                         model.pdfFindFocus += 1
                     }
                 })
+                .popover(item: $removal) { anchor in
+                    CommentForm(model: model, anchor: anchor)
+                }
                 .overlay(alignment: .topTrailing) {
                     if model.pdfFindShown {
                         PDFFindBar(model: model)
@@ -174,6 +187,8 @@ private struct VellumPane: NSViewRepresentable {
     let url: URL
     let generation: Int
     var livePage: Sprig.PageUpdate?
+    let comparison: PDFComparison
+    let onRemovalComment: (String) -> Void
     let dark: Bool
     let reading: Bool
     let syncTarget: PDFSyncTarget?
@@ -207,7 +222,15 @@ private struct VellumPane: NSViewRepresentable {
         defer { HitchLog.end(hitch, "PDF pane update") }
         let onCommandClick = onCommandClick, onSelect = onSelect
         view.onSourceClick = onCommandClick
-        view.onSelection = { s in onSelect(s.map { PDFTextAnchor(page: $0.page + 1, x: $0.x, y: $0.y, text: $0.text) }) }
+        view.setRemovals(comparison.removals, label: comparison.label)
+        view.onRemovalSelected = comparison.selectedRemoval
+        view.onRemovalComment = onRemovalComment
+        view.onSelection = { selection in
+            onSelect(selection.map {
+                PDFTextAnchor(page: $0.page + 1, x: $0.x, y: $0.y, text: $0.text,
+                              source: $0.addition.flatMap(comparison.locations.additionSource))
+            })
+        }
         view.onSelectionRect = onSelectionRect
         view.onVisiblePages = onVisiblePages
         view.onFindRequest = onFindRequest
@@ -266,6 +289,7 @@ private struct VellumPane: NSViewRepresentable {
         }
         if let syncTarget, c.syncID != syncTarget.id {
             c.syncID = syncTarget.id
+            if let name = syncTarget.destination, view.revealChange(name) { return }
             view.reveal(page: syncTarget.page, rectFromTop: syncTarget.rect)
         }
     }
@@ -297,16 +321,11 @@ private struct VellumPane: NSViewRepresentable {
 /// Comment on the text selected in the PDF: the note goes into the source as `% COMMENT: …`.
 private struct CommentButton: View {
     @Bindable var model: ProjectModel
-    @State private var editing = false
-    @State private var note = ""
     @State private var anchor: PDFTextAnchor?
-    @FocusState private var focused: Bool
 
     var body: some View {
         Button {
             anchor = model.pdfSelection
-            note = ""
-            editing = true
         } label: {
             Image(systemName: "text.bubble")
                 .frame(width: 30, height: 30)
@@ -316,38 +335,49 @@ private struct CommentButton: View {
         .help(model.pdfSelection == nil ? "Select text in the PDF to comment on it"
                                         : "Comment on the selection (added to the source as % COMMENT)")
         .accessibilityLabel("Add comment")
-        .popover(isPresented: $editing, arrowEdge: .top) {
-            VStack(alignment: .leading, spacing: 8) {
-                if let quote = anchor?.text.replacingOccurrences(of: "\n", with: " ") {
-                    Text("“\(quote.count > 80 ? String(quote.prefix(77)) + "…" : quote)”")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                TextField("Comment", text: $note, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...20)   // grows with the text; scrolls only past 20 lines
-                    .fixedSize(horizontal: false, vertical: true)
-                    .focused($focused)
-                    .onSubmit(submit)
-                HStack {
-                    Spacer()
-                    Button("Cancel") { editing = false }
-                        .keyboardShortcut(.cancelAction)
-                    Button("Add Comment", action: submit)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .padding(14)
-            .frame(width: 320)
-            .onAppear { focused = true }
+        .popover(item: $anchor, arrowEdge: .top) { anchor in
+            CommentForm(model: model, anchor: anchor)
         }
+    }
+}
+
+private struct CommentForm: View {
+    let model: ProjectModel
+    let anchor: PDFTextAnchor
+    @Environment(\.dismiss) private var dismiss
+    @State private var note = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let quote = anchor.text.replacingOccurrences(of: "\n", with: " ")
+            Text("“\(quote.count > 80 ? String(quote.prefix(77)) + "…" : quote)”")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            TextField("Comment", text: $note, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(1...20)   // grows with the text; scrolls only past 20 lines
+                .fixedSize(horizontal: false, vertical: true)
+                .focused($focused)
+                .onSubmit(submit)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Add Comment", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .frame(width: 320)
+        .onAppear { focused = true }
     }
 
     private func submit() {
-        guard let anchor, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        editing = false
+        guard !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        dismiss()
         model.addComment(note, at: anchor)
     }
 }

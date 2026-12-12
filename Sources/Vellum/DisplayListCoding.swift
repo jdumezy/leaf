@@ -108,8 +108,16 @@ extension DisplayList {
                 ops.append(.pdfOps(String(decoding: pool[start..<(start + length)], as: UTF8.self), transform: f[2] as! CGAffineTransform))
             }
         }
+        var anchors: [String: CGPoint] = [:]
+        if flags & 4 != 0 {
+            for _ in 0..<(try r.u32()) {
+                let name = try r.string()
+                let x = try r.f32(), y = try r.f32()
+                if x.isFinite, y.isFinite { anchors[name] = CGPoint(x: CGFloat(x), y: CGFloat(y)) }
+            }
+        }
         self.init(size: CGSize(width: width, height: height), fallback: flags & 1 != 0, vector: v1 && flags & 2 != 0,
-                  lines: lines, ops: ops, fonts: fonts)
+                  lines: lines, ops: ops, fonts: fonts, anchors: anchors)
     }
 
     /// Vector command codes (contract v1).
@@ -217,10 +225,11 @@ extension DisplayList {
             pool.append(0)
             return offset
         }
+        let flags: UInt16 = (fallback ? 1 : 0) | (anchors.isEmpty ? 0 : 4)
         if vector {
-            w.bytes(Array("LDL1".utf8)); w.u16(1); w.u16((fallback ? 1 : 0) | 2)
+            w.bytes(Array("LDL1".utf8)); w.u16(1); w.u16(flags | 2)
         } else {
-            w.bytes(Array("LDL0".utf8)); w.u16(0); w.u16(fallback ? 1 : 0)
+            w.bytes(Array("LDL0".utf8)); w.u16(0); w.u16(flags)
         }
         w.f32(size.width); w.f32(size.height)
         w.u32(UInt32(lines.count))
@@ -256,6 +265,14 @@ extension DisplayList {
         }
         w.u32(UInt32(pool.count))
         w.bytes(pool)
+        if !anchors.isEmpty {
+            w.u32(UInt32(anchors.count))
+            for name in anchors.keys.sorted() {
+                w.string(name)
+                w.f32(anchors[name]!.x)
+                w.f32(anchors[name]!.y)
+            }
+        }
         return w.data
     }
 }

@@ -711,6 +711,17 @@ end
 
 local function whatsit(n, x, y, box)
   local w = WHATSIT[d_getsubtype(n)]
+  if w == "pdf_dest" then
+    local name = d_getfield(n, "dest_id")
+    if type(name) == "string" and #name <= 255 and name:match("^leaf%.[%w%.]+$") then
+      local X, Y = px(x), py(y)
+      if W.tm then
+        local t = W.tm
+        X, Y = t[1] * X + t[3] * Y + t[5], t[2] * X + t[4] * Y + t[6]
+      end
+      W.anchors[#W.anchors + 1] = spack("<s2ff", name, X, Y)
+    end
+  end
   if W.v1 then
     -- \pdfsave, \pdfrestore and \pdfsetmatrix are origin-mode literals "q", "Q" and
     -- "a b c d 0 0 cm" to LuaTeX's backend.
@@ -1020,7 +1031,7 @@ local function write_dl(head, pg, gen)
   local function walk(v1)
     local cstack = {}
     for i = 1, #page_stack0 do cstack[i] = page_stack0[i] end
-    W = { ops = {}, nops = 0, lines = {}, pool = {}, poollen = 0, colour = 0x000000FF, colours = {},
+    W = { anchors = {}, ops = {}, nops = 0, lines = {}, pool = {}, poollen = 0, colour = 0x000000FF, colours = {},
           cstack = cstack, tstack = {}, tm = nil, ph = ph / SP, ox = ho + tex.hoffset,
           oy = vo + tex.voffset, margin = pdf.getlinkmargin and pdf.getlinkmargin() or 0, space = false,
           vectors = 0 }
@@ -1050,7 +1061,7 @@ local function write_dl(head, pg, gen)
     end
   end
   if tablestale then write_table() end
-  local flags = (W.fallback and 1 or 0) + (v1 and 2 or 0)
+  local flags = (W.fallback and 1 or 0) + (v1 and 2 or 0) + (#W.anchors > 0 and 4 or 0)
   -- Glyph runs with matrices (expansion) need contract v1; without vector commands the page
   -- keeps line-level damage (flag 2 off).
   local v1file = v1 or W.glyph_matrix
@@ -1067,6 +1078,7 @@ local function write_dl(head, pg, gen)
   f:write(spack("<c4I2I2ff", v1file and "LDL1" or "LDL0", v1file and 1 or 0, flags, pw / SP, ph / SP),
           spack("<I4", #W.lines), tconcat(W.lines),
           spack("<I4", W.nops), tconcat(W.ops), spack("<I4", W.poollen), tconcat(W.pool))
+  if #W.anchors > 0 then f:write(spack("<I4", #W.anchors), tconcat(W.anchors)) end
   f:close()
   local why = W.fallback
   W = {}
