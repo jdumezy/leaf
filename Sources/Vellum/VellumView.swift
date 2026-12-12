@@ -63,6 +63,7 @@ public final class VellumView: NSView {
 
     // Instrumentation (benchmarks): main-thread time of the last live update, all main-thread
     // time spent by Vellum, and the phases of the last live update.
+    public var onMainThreadWork: ((TimeInterval) -> Void)?
     public private(set) var lastMainThreadTime: CFTimeInterval = 0
     public private(set) var totalMainThreadTime: CFTimeInterval = 0
     public private(set) var lastLiveTimings = ""
@@ -78,6 +79,7 @@ public final class VellumView: NSView {
             let t = CACurrentMediaTime() - t0
             lastMainThreadTime = t
             totalMainThreadTime += t
+            onMainThreadWork?(t)
             measuring = false
         }
         return body()

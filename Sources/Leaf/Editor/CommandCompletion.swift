@@ -128,10 +128,8 @@ final class CommandCompletion {
     /// Call after each edit; `typed` is false for caret moves (they only close the list).
     func update(typed: Bool) {
         guard !inserting, let textView, let project, textView.selectedRange().length == 0 else { hide(); return }
-        let ns = textView.string as NSString
         let caret = textView.selectedRange().location
-        let lineStart = ns.lineRange(for: NSRange(location: caret, length: 0)).location
-        let before = ns.substring(with: NSRange(location: lineStart, length: caret - lineStart))
+        let before = textView.linePrefix(at: caret)
         if Self.inComment(before) { hide(); return }
 
         var kind: CompletionItem.Kind

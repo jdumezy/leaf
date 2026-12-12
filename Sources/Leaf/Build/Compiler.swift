@@ -140,6 +140,8 @@ final class Compiler {
     /// `automatic` marks recompiles triggered by typing: if one ends in errors, the last good PDF
     /// stays on screen instead of flashing a broken one (a manual Run always shows what was produced).
     func run(clean: Bool, automatic: Bool = false) {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "compile kickoff") }
         currentIsAutomatic = automatic
         guard let main = mainFile else {
             diagnostics = [Diagnostic(severity: .error, file: nil, line: nil,

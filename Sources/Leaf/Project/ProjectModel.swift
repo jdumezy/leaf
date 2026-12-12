@@ -137,8 +137,12 @@ final class ProjectModel {
     let bib = BibIndex()
 
     private var watcher: FileWatcher?
-    private var saveWork: DispatchWorkItem?
+    @ObservationIgnored private var saveWork: DispatchWorkItem?
+    @ObservationIgnored private var saveRevision = 0
     private var analysisWork: DispatchWorkItem?
+    @ObservationIgnored private var analysisRevision = 0
+    @ObservationIgnored private var analysisJob: DispatchWorkItem?
+    private let analysisQueue = DispatchQueue(label: "Leaf project analysis", qos: .userInitiated)
     var indexedBibDates: [URL: Date] = [:]
 
     init(root: URL) {
@@ -282,29 +286,44 @@ final class ProjectModel {
         }
         noteTyping(buffer)
         saveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            guard buffer.save() else { return }
-            if buffer.url.pathExtension.lowercased() == "tex" {
-                let text = buffer.storage.string
-                if text.contains("\\bibliography") || text.contains("\\addbibresource") { self.reindexBibliographies() }
-            }
-            guard self.settings.liveCompile, !self.isCompletingCitation else { return }
-            if self.live.state == .live {
-                // The live engine already shows the edit; latexmk (final PDF, SyncTeX, references)
-                // waits for a real pause so the two don't compete while you type.
-                self.scheduleIdleCompile()
-            } else {
-                self.compiler.run(clean: false, automatic: true)
-            }
-        }
+        saveRevision += 1
+        let revision = saveRevision
+        let work = DispatchWorkItem { [weak self] in self?.autosaveSources(revision: revision) }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
         scheduleAnalysis()
     }
 
+    /// A pause can span edits in several tabs. Build once their saves are complete.
+    private func autosaveSources(revision: Int) {
+        let dirty = buffers.values.filter { !$0.isMarkdown && $0.isDirty && !$0.hasConflict }
+        var remaining = dirty.count
+        var wroteAny = false
+        for buffer in dirty {
+            buffer.autosave { [weak self] written in
+                guard let self else { return }
+                if written {
+                    wroteAny = true
+                    if buffer.url.pathExtension.lowercased() == "tex" {
+                        let text = buffer.text
+                        if text.contains("\\bibliography") || text.contains("\\addbibresource") { self.reindexBibliographies() }
+                    }
+                }
+                remaining -= 1
+                guard remaining == 0, wroteAny, self.saveRevision == revision,
+                      self.settings.liveCompile, !self.isCompletingCitation else { return }
+                if self.live.state == .live {
+                    self.scheduleIdleCompile()
+                } else {
+                    self.compiler.run(clean: false, automatic: true)
+                }
+            }
+        }
+    }
+
     func saveAll() {
         saveWork?.cancel()
+        saveRevision += 1
         buffers.values.forEach { $0.save() }
     }
 
@@ -323,6 +342,8 @@ final class ProjectModel {
     // MARK: Outline, macros, lint
 
     func scheduleAnalysis() {
+        analysisRevision += 1
+        analysisJob?.cancel()
         analysisWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -333,65 +354,38 @@ final class ProjectModel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
-    private func recomputeTags() {
-        taggedComments = texFiles.flatMap { url in TaggedComment.scan(text(of: url) ?? "", file: url) }
-    }
-
-    func recomputeOutline() {
-        recomputeTags()
-        guard let main = mainFile, let text = text(of: main) else { outline = []; return }
-        var items: [OutlineItem] = []
-        var visited = Set<URL>()
-        collectOutline(file: main, text: text, into: &items, visited: &visited, depth: 0)
-        outline = items
-        // Include macros from files loaded after \begin{document}, with the main file last so its definitions win.
-        let styles = tree.allFiles.filter { $0.url.pathExtension == "sty" }
-            .compactMap { try? String(contentsOf: $0.url, encoding: .utf8) }
-        let others = texFiles.filter { $0 != main }.compactMap { self.text(of: $0) }
-        let all = (styles + others + [text]).joined(separator: "\n")
-        macros = Core.macros(Core.utf16(all as NSString))
-    }
-
-    private func collectOutline(file: URL, text: String, into items: inout [OutlineItem],
-                                visited: inout Set<URL>, depth: Int) {
-        guard depth < 8, visited.insert(file).inserted else { return }
-        let ns = text as NSString
-        let entries = Core.outline(Core.utf16(ns))
-        // Includes, in order, with their offsets. TeX resolves \input paths against the main
-        // file's folder (its working directory); the including file's folder is a fallback.
-        var includes: [(offset: Int, url: URL)] = []
-        let regex = /\\(?:input|include|subfile)\{([^}]+)\}/
-        let bases = [mainFile?.deletingLastPathComponent(), file.deletingLastPathComponent()].compactMap { $0 }
-        var location = 0
-        while location < ns.length {
-            let range = ns.lineRange(for: NSRange(location: location, length: 0))
-            let line = ns.substring(with: range)
-            let code = line.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-            for match in code.matches(of: regex) {
-                var name = String(match.1).trimmingCharacters(in: .whitespaces)
-                if (name as NSString).pathExtension.isEmpty { name += ".tex" }
-                let offset = range.location + (String(line[..<match.range.lowerBound]) as NSString).length
-                if let url = bases.lazy.map({ $0.appendingPathComponent(name).standardizedFileURL })
-                    .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-                    includes.append((offset, url))
+    func recomputeOutline(completion: (() -> Void)? = nil) {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "project analysis request") }
+        analysisJob?.cancel()
+        analysisRevision += 1
+        let revision = analysisRevision
+        let main = mainFile
+        let files = texFiles
+        let tree = tree
+        let open = Set(buffers.keys)
+        let job = DispatchWorkItem { [weak self] in
+            let result = ProjectAnalysis(mainFile: main, texFiles: files, tree: tree) { url in
+                // Snapshot only buffers the analysis actually reads. A large open bibliography
+                // costs nothing here unless the document explicitly inputs it.
+                let key = url.standardizedFileURL
+                if open.contains(key), let text = DispatchQueue.main.sync(execute: { self?.buffers[key]?.storage.immutableText }) {
+                    return text as String
                 }
+                return try? String(contentsOf: url, encoding: .utf8)
             }
-            location = NSMaxRange(range)
-        }
-        var nextInclude = 0
-        for entry in entries {
-            while nextInclude < includes.count, includes[nextInclude].offset < entry.offset {
-                let inc = includes[nextInclude].url
-                if let t = self.text(of: inc) { collectOutline(file: inc, text: t, into: &items, visited: &visited, depth: depth + 1) }
-                nextInclude += 1
+            let outline = result.outline, tags = result.tags, macros = result.macros
+            DispatchQueue.main.async {
+                defer { completion?() }
+                guard let self, self.analysisRevision == revision, self.mainFile == main else { return }
+                self.outline = outline
+                self.taggedComments = tags
+                self.macros = macros
+                self.analysisJob = nil
             }
-            items.append(OutlineItem(level: entry.level, title: entry.title, file: file, line: entry.line))
         }
-        while nextInclude < includes.count {
-            let inc = includes[nextInclude].url
-            if let t = self.text(of: inc) { collectOutline(file: inc, text: t, into: &items, visited: &visited, depth: depth + 1) }
-            nextInclude += 1
-        }
+        analysisJob = job
+        analysisQueue.async(execute: job)
     }
 
     private func runLint() {

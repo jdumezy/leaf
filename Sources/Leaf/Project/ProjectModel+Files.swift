@@ -174,6 +174,8 @@ extension ProjectModel {
     // MARK: File changes
 
     func filesChanged(_ urls: [URL]) {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "project file watcher") }
         var treeChanged = false
         var reloaded = false
         var bibChanged = false
@@ -196,10 +198,9 @@ extension ProjectModel {
             if mainFile == nil || !FileManager.default.fileExists(atPath: mainFile!.path) { detectMainFile() }
         }
         if bibChanged { reindexBibliographies() }
-        if reloaded {
-            scheduleAnalysis()
-            if settings.liveCompile { compiler.run(clean: false, automatic: true) }
-        }
+        let analysisInputChanged = treeChanged && urls.contains { ["tex", "sty", "ltx"].contains($0.pathExtension.lowercased()) }
+        if reloaded || analysisInputChanged { scheduleAnalysis() }
+        if reloaded && settings.liveCompile { compiler.run(clean: false, automatic: true) }
         git.refresh()
     }
 

@@ -85,6 +85,7 @@ struct LeafApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
+        HitchLog.active?.install()
         Sprig.removeStaleFiles()   // before any project window starts an engine
         RecentProjects.pruneTemporary()
     }

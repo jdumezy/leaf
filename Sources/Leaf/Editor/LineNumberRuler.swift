@@ -21,6 +21,8 @@ final class LineNumberRuler: NSRulerView {
     }
 
     override func drawHashMarksAndLabels(in rect: NSRect) {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "line-number gutter") }
         guard let editor, let layoutManager = editor.layoutManager, let container = editor.textContainer else { return }
         let highlighter = editor.highlighter
         let visible = editor.visibleRect

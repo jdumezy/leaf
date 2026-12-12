@@ -153,10 +153,16 @@ private struct VellumPane: NSViewRepresentable {
     var onVisiblePages: (ClosedRange<Int>?) -> Void = { _ in }
 
     func makeNSView(context: Context) -> VellumView {
-        VellumView(frame: .zero)
+        let view = VellumView(frame: .zero)
+        if let log = HitchLog.active {
+            view.onMainThreadWork = { log.record("Vellum page update", duration: $0) }
+        }
+        return view
     }
 
     func updateNSView(_ view: VellumView, context: Context) {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "PDF pane update") }
         let onCommandClick = onCommandClick, onSelect = onSelect
         view.onSourceClick = onCommandClick
         view.onSelection = { s in onSelect(s.map { PDFTextAnchor(page: $0.page + 1, x: $0.x, y: $0.y, text: $0.text) }) }
