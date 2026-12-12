@@ -23,8 +23,9 @@ final class VimUndoResetTests: XCTestCase {
         textView.string = "hello world"
         let buffer = TextViewVimBuffer(textView: textView)
         buffer.beginEditGroup()
-        XCTAssertFalse(delegate.manager.isUndoRegistrationEnabled)
-        delegate.manager.removeAllActions()          // also re-enables registration
+        // Registration is paused only during each edit of the insert, not between them.
+        XCTAssertTrue(delegate.manager.isUndoRegistrationEnabled)
+        delegate.manager.removeAllActions()
         XCTAssertTrue(delegate.manager.isUndoRegistrationEnabled)
         buffer.replace(NSRange(location: 0, length: 0), with: "x")
         buffer.endEditGroup()                         // must not raise

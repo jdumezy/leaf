@@ -31,6 +31,7 @@ struct EditorView: NSViewRepresentable {
             }
         }
         coordinator.vimBuffer = vimBuffer
+        textView.vimBuffer = vimBuffer
         let engine = VimEngine(buffer: vimBuffer)
         engine.onModeChange = { [weak coordinator] mode in coordinator?.vimModeChanged(mode) }
         engine.onSearchChange = { [weak coordinator] in coordinator?.vimSearchChanged() }

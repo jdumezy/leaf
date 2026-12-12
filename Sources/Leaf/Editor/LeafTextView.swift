@@ -22,6 +22,10 @@ final class LeafTextView: NSTextView {
     var inlineErrors: [Int: String] = [:]
 
     var vim: VimEngine?
+    /// The Vim side of undo: an insert's step is split at the same points as plain typing.
+    weak var vimBuffer: TextViewVimBuffer?
+    /// The last edit, for splitting typing into undo steps.
+    private var lastEdit = (time: 0.0, end: -1, run: 0, newline: false)
     var vimEnabled = false {
         didSet {
             vim?.isEnabled = vimEnabled
@@ -107,6 +111,53 @@ final class LeafTextView: NSTextView {
             return
         }
         super.keyDown(with: event)
+    }
+
+    /// Registration paused for the change in progress (inside a Vim step).
+    private var registrationPaused = false
+
+    // Every change asks here first (the single-range form calls this one).
+    override func shouldChangeText(inRanges affectedRanges: [NSValue], replacementStrings: [String]?) -> Bool {
+        if affectedRanges.count == 1, let manager = undoManager, !manager.isUndoing, !manager.isRedoing {
+            splitUndoIfNeeded(affectedRanges[0].rangeValue, replacementStrings?.first ?? "")
+        }
+        // Typed text inside a Vim step is registered with the step, not on its own.
+        if vimEnabled, !registrationPaused, let buffer = vimBuffer, buffer.isCollecting {
+            registrationPaused = buffer.pauseRegistration()
+        }
+        let ok = super.shouldChangeText(inRanges: affectedRanges, replacementStrings: replacementStrings)
+        if !ok { resumeRegistration() }
+        return ok
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        resumeRegistration()
+    }
+
+    private func resumeRegistration() {
+        guard registrationPaused else { return }
+        registrationPaused = false
+        if let manager = undoManager, !manager.isUndoRegistrationEnabled { manager.enableUndoRegistration() }
+    }
+
+    /// Typing is undone a little at a time: a new step after a pause of a second, after a new
+    /// line, when the edit isn't where the last one ended (the caret moved), and at a space or
+    /// punctuation once a step holds 30 characters. Without this, one undo removed everything
+    /// typed since the caret last moved (or, in Vim, the whole insert).
+    private func splitUndoIfNeeded(_ range: NSRange, _ replacement: String) {
+        let now = CACurrentMediaTime()
+        let inserted = (replacement as NSString).length
+        let last = lastEdit
+        let contiguous = range.location == last.end || NSMaxRange(range) == last.end
+        let boundary = replacement.first.map { $0.isWhitespace || $0.isPunctuation } ?? false
+        let split = last.end >= 0 && (now - last.time > 1.0 || !contiguous || last.newline
+                                      || (last.run >= 30 && boundary))
+        if split {
+            if vimEnabled, vim?.hasPendingUndoStep == true { vimBuffer?.splitStep() } else { breakUndoCoalescing() }
+        }
+        lastEdit = (now, range.location + inserted, (split ? 0 : last.run) + max(inserted, range.length),
+                    replacement.hasSuffix("\n"))
     }
 
     // ⌘Z / ⌘⇧Z and the Edit menu. In Vim insert mode the engine collects the insert into one
