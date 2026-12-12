@@ -38,6 +38,27 @@ final class LeafVimTests: XCTestCase {
         XCTAssertEqual(editor.buffer.text, "xone two")
     }
 
+    func testArrowHomeAndEndKeysMoveInNormalMode() {
+        let (left, down, up, right, home, end) = ("\u{F702}", "\u{F701}", "\u{F700}", "\u{F703}", "\u{F729}", "\u{F72B}")
+        let editor = Editor("abc\ndef")
+        editor.press(right + right)
+        XCTAssertEqual(editor.position, 2)
+        editor.press(down)
+        XCTAssertEqual(editor.position, 6)
+        editor.press(left + up)
+        XCTAssertEqual(editor.position, 1)
+        editor.press(end)
+        XCTAssertEqual(editor.position, 2)
+        editor.press(home)
+        XCTAssertEqual(editor.position, 0)
+        editor.press("2" + right)   // counts apply
+        XCTAssertEqual(editor.position, 2)
+        editor.press("d" + left)    // and operators take them as motions
+        XCTAssertEqual(editor.buffer.text, "ac\ndef")
+        editor.press("i")           // in insert mode the editor moves the caret itself
+        XCTAssertFalse(editor.engine.handle(VimKey(characters: left)))
+    }
+
     func testGraphemeSelectionsAndLineBoundaries() {
         let editor = Editor("a👩🏽‍💻e\u{301}\r\n\r\nxy")
         editor.press("l")

@@ -21,12 +21,27 @@ struct InsertPatch {
     let caretOffset: Int
 
     init?(before: VimText, after: VimText, anchor: Int, caret: Int) {
-        guard before.source != after.source else { return nil }
-        var lower = 0
+        guard !before.hasSameText(as: after) else { return nil }
         let prefixLimit = min(anchor, caret, before.end, after.end)
+        // Skip the equal start and end by comparing code units in blocks (a large file has
+        // millions of graphemes), landing on grapheme boundaries both texts share; then finish
+        // grapheme by grapheme as before.
+        let unitLimit = min(before.offset(prefixLimit), after.offset(prefixLimit))
+        let prefixUnits = before.commonPrefixUnits(with: after, limit: unitLimit)
+        var lower = prefixUnits > 0 ? min(before.position(prefixUnits - 1), prefixLimit) : 0
         while lower < prefixLimit, before[lower] == after[lower] { lower += 1 }
+        let lowerOffset = before.offset(lower)
+        var suffix = before.commonSuffixUnits(with: after, limit: min(before.ns.length, after.ns.length) - lowerOffset)
         var oldEnd = before.end
         var newEnd = after.end
+        while suffix > 0 {
+            oldEnd = before.boundary(atOrAfter: before.ns.length - suffix)
+            newEnd = after.boundary(atOrAfter: after.ns.length - suffix)
+            let oldSuffix = before.ns.length - before.offset(oldEnd)
+            let newSuffix = after.ns.length - after.offset(newEnd)
+            if oldSuffix == newSuffix { break }
+            suffix = min(oldSuffix, newSuffix)
+        }
         while oldEnd > lower, newEnd > lower, before[oldEnd - 1] == after[newEnd - 1] {
             oldEnd -= 1
             newEnd -= 1
@@ -115,7 +130,7 @@ extension VimEngine {
         }
         let finalCaret = insert(replay, for: session.record, from: session.anchor, existingCaret: caret)
         leaveInsertCursor(at: finalCaret)
-        if text.source != session.original { lastChange = recordWithReplay(session.record, replay) }
+        if !text.hasSameText(as: session.original) { lastChange = recordWithReplay(session.record, replay) }
         insertSession = nil
         if session.groupOpen { buffer.endEditGroup() }
         clearPending()

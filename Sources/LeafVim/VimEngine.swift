@@ -61,8 +61,8 @@ public final class VimEngine {
 
     var text: VimText {
         let current = buffer.string
-        if let snapshot, current.isEqual(to: snapshot.source) { return snapshot }
-        let updated = VimText(current as String)
+        if let snapshot, snapshot.ns === current || current.isEqual(to: snapshot.source) { return snapshot }
+        let updated = VimText(current)
         snapshot = updated
         return updated
     }

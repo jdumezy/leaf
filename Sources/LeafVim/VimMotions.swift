@@ -18,16 +18,17 @@ enum Motion {
 
     init?(key: Character) {
         switch key {
-        case "h": self = .left
-        case "l", " ": self = .right
-        case "j": self = .vertical(1)
-        case "k": self = .vertical(-1)
+        // The arrow, Home and End keys arrive as AppKit's function-key characters.
+        case "h", "\u{F702}": self = .left
+        case "l", " ", "\u{F703}": self = .right
+        case "j", "\u{F701}": self = .vertical(1)
+        case "k", "\u{F700}": self = .vertical(-1)
         case "w", "W": self = .wordForward(big: key == "W")
         case "b", "B": self = .wordBackward(big: key == "B")
         case "e", "E": self = .wordEnd(big: key == "E")
-        case "0": self = .lineStart
+        case "0", "\u{F729}": self = .lineStart
         case "^": self = .firstNonblank
-        case "$": self = .lineEnd
+        case "$", "\u{F72B}": self = .lineEnd
         case "G": self = .lastLine
         case ";", ",": self = .repeatFind(reverse: key == ",")
         case "%": self = .matching

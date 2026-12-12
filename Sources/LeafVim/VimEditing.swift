@@ -252,7 +252,7 @@ extension VimEngine {
             let repeated = Register(content: String(repeating: value.content, count: count), linewise: value.linewise)
             put(repeated, replacing: region, in: document)
         }
-        if insertSession == nil, text.source != document.source { lastChange = recordWithReplay(record, replay) }
+        if insertSession == nil, !text.hasSameText(as: document) { lastChange = recordWithReplay(record, replay) }
     }
 
     private func allowsEmptyChange(_ target: Target) -> Bool {
@@ -388,7 +388,7 @@ extension VimEngine {
         var joinPoint = initial.end
         for index in (first + 1)...last {
             let line = document.lines[index]
-            let trimmed = document.characters[line.range].drop(while: \.isWhitespace)
+            let trimmed = document.characters(in: line.range).drop(while: \.isWhitespace)
             joinPoint = initial.start + result.count
             if let left = result.last, !left.isWhitespace, let right = trimmed.first, right != ")" {
                 result.append(" ")
@@ -402,7 +402,7 @@ extension VimEngine {
     private func toggleCase(in range: Range<Int>, advance: Bool, document: VimText) {
         guard !range.isEmpty else { return }
         var result = ""
-        for character in document.characters[range] {
+        for character in document.characters(in: range) {
             result += character.isUppercase ? character.lowercased() : character.uppercased()
         }
         let offset = document.range(range).location
