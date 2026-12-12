@@ -16,6 +16,8 @@ final class LeafTextView: NSTextView {
     }
     /// Gutter markers per 0-based line.
     var lineMarkers: [Int: Diagnostic.Severity] = [:]
+    /// Lines changed since the last commit (drawn in the gutter).
+    var gitChanges = GitLineChanges()
     /// Inline error messages per 0-based line.
     var inlineErrors: [Int: String] = [:]
 
@@ -84,13 +86,11 @@ final class LeafTextView: NSTextView {
     }
 
     static let paragraphStyle: NSParagraphStyle = {
-        // A steady 18 pt rhythm on 13 pt text; wrapped lines are indented by two characters so
-        // they read as the continuation of their line.
+        // A steady 18 pt rhythm on 13 pt text. Wrapped lines start at the left edge, like the
+        // first (no hanging indent).
         let p = NSMutableParagraphStyle()
         p.minimumLineHeight = 18
         p.maximumLineHeight = 18
-        let char = ("0" as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]).width
-        p.headIndent = (2 * char).rounded()
         return p
     }()
 

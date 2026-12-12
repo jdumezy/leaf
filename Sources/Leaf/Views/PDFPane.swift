@@ -249,7 +249,8 @@ private struct CommentButton: View {
                 }
                 TextField("Comment", text: $note, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...4)
+                    .lineLimit(1...20)   // grows with the text; scrolls only past 20 lines
+                    .fixedSize(horizontal: false, vertical: true)
                     .focused($focused)
                     .onSubmit(submit)
                 HStack {

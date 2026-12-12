@@ -9,6 +9,9 @@ final class GitService {
     private(set) var lastMessage: String?
     private(set) var lastCommitFailed = false
 
+    /// Posted after a commit from Leaf, so editors refresh their change bars.
+    static let didCommit = Notification.Name("LeafGitDidCommit")
+
     init(root: URL) {
         self.root = root
         refresh()
@@ -44,6 +47,7 @@ final class GitService {
             let result = Self.git(["commit", "-m", msg], in: root)
             DispatchQueue.main.async {
                 self.lastCommitFailed = result.status != 0
+                if result.status == 0 { NotificationCenter.default.post(name: Self.didCommit, object: self) }
                 self.lastMessage = result.status == 0 ? "Committed: \(msg)"
                     : result.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.refresh()

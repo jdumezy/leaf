@@ -12,6 +12,8 @@ final class EquationPreview: NSObject, WKScriptMessageHandler {
     private var anchor: NSRect = .zero
     private weak var parentWindow: NSWindow?
     private var visible = false
+    private var size: NSSize?
+    var isShown: Bool { visible }
     /// Whether a preview is wanted now: false from `hide()` until the next `show()`, so a size
     /// message from a render that was still in flight cannot bring the panel back.
     private var wanted = false
@@ -69,6 +71,23 @@ final class EquationPreview: NSObject, WKScriptMessageHandler {
         if ready { work() } else { pending = work }
     }
 
+    /// Follows the math when the editor scrolls, without rendering again.
+    func move(anchorInScreen: NSRect) {
+        anchor = anchorInScreen
+        if visible, let window = parentWindow { place(in: window) }
+    }
+
+    /// Below the math's last line, or above its first when there is no room below.
+    private func place(in window: NSWindow) {
+        guard let size else { return }
+        var origin = NSPoint(x: anchor.minX, y: anchor.minY - size.height - 6)
+        if let screen = window.screen?.visibleFrame {
+            if origin.y < screen.minY { origin.y = anchor.maxY + 6 }
+            origin.x = min(max(origin.x, screen.minX + 4), screen.maxX - size.width - 4)
+        }
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+    }
+
     func hide() {
         wanted = false
         guard visible else { return }
@@ -82,13 +101,8 @@ final class EquationPreview: NSObject, WKScriptMessageHandler {
               let w = body["w"] as? Double, let h = body["h"] as? Double, w > 1, h > 1,
               wanted, (body["id"] as? Int) == request,
               let window = parentWindow else { return }
-        let size = NSSize(width: min(w, 900), height: min(h, 500))
-        var origin = NSPoint(x: anchor.minX, y: anchor.minY - size.height - 6)
-        if let screen = window.screen?.visibleFrame {
-            if origin.y < screen.minY { origin.y = anchor.maxY + 6 }
-            origin.x = min(max(origin.x, screen.minX + 4), screen.maxX - size.width - 4)
-        }
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        size = NSSize(width: min(w, 900), height: min(h, 500))
+        place(in: window)
         if !visible {
             visible = true
             window.addChildWindow(panel, ordered: .above)

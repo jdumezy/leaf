@@ -13,6 +13,9 @@ struct EditorView: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.preview = EquationPreview()
         coordinator.textView = textView
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(coordinator, selector: #selector(Coordinator.editorScrolled(_:)),
+                                               name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
         textView.delegate = coordinator
         coordinator.completion = CitationCompletion(textView: textView, project: model)
         coordinator.commands = CommandCompletion(textView: textView, project: model)
@@ -82,6 +85,11 @@ struct EditorView: NSViewRepresentable {
         fileprivate var preview: EquationPreview?
         private var compileSignature = ""
         private var lintSignature = ""
+        /// The open file's committed lines, for the gutter's change bars.
+        private var committed: (url: URL, lines: [Substring])?
+        private var gitDiffWork: DispatchWorkItem?
+        private var gitGeneration = 0
+        private static let gitQueue = DispatchQueue(label: "Leaf.git-gutter", qos: .utility)
         private var language: DocumentLanguage?
 
         init(model: ProjectModel) {
@@ -91,6 +99,8 @@ struct EditorView: NSViewRepresentable {
                                                    name: TextBuffer.didReplaceText, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(windowBecameKey(_:)),
                                                    name: NSWindow.didBecomeKeyNotification, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(gitCommitted(_:)),
+                                                   name: GitService.didCommit, object: nil)
         }
 
         // MARK: Buffer switching
@@ -111,6 +121,9 @@ struct EditorView: NSViewRepresentable {
                 old.parkIndex(textView.highlighter)
             }
             self.buffer = buffer
+            textView.gitChanges = GitLineChanges()
+            committed = nil
+            reloadCommitted()
             // Spelling marks in a bibliography are only names and keys, and checking a 40 MB file
             // makes AppKit copy large stretches of it.
             let spellCheck = buffer.url.pathExtension.lowercased() != "bib" && buffer.storage.length < 4_000_000
@@ -209,6 +222,7 @@ struct EditorView: NSViewRepresentable {
             defer { HitchLog.end(hitch, "editor text change") }
             guard let textView, let buffer else { return }
             buffer.noteEdit()
+            scheduleGitDiff()
             updateCaretPosition()   // the selection changed before the line table was updated
             textView.refreshGutter()
             if buffer.isMarkdown {
@@ -228,6 +242,7 @@ struct EditorView: NSViewRepresentable {
             textView.highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: !buffer.isMarkdown)
             compileSignature = ""
             lintSignature = ""
+            scheduleGitDiff(delay: 0)
             updateCaretPosition()
             textView.refreshGutter()
             textView.needsDisplay = true
@@ -311,16 +326,87 @@ struct EditorView: NSViewRepresentable {
             let ns = textView.string as NSString
             let (tex, display) = MathSource.katexSource(text: ns, content: region.range, display: region.display)
             guard !tex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { preview?.hide(); return }
-            // Anchor below the last line of the region.
-            let endLine = textView.highlighter.lineRange(textView.highlighter.line(at: NSMaxRange(region.range)))
-            let startLine = textView.highlighter.lineRange(textView.highlighter.line(at: region.range.location))
-            let first = textView.firstRect(forCharacterRange: NSRange(location: startLine.location, length: 0), actualRange: nil)
-            let last = textView.firstRect(forCharacterRange: NSRange(location: endLine.location, length: 0), actualRange: nil)
-            let caretRect = textView.firstRect(forCharacterRange: NSRange(location: caret, length: 0), actualRange: nil)
-            let anchor = NSRect(x: display ? first.minX + 24 : caretRect.minX - 20, y: last.minY,
-                                width: 1, height: max(first.maxY - last.minY, last.height))
+            guard let anchor = previewAnchor(region.range, display: display, caret: caret) else { preview?.hide(); return }
             shownMacros = model.macros
             preview?.show(tex: tex, display: display, macros: model.macros, anchorInScreen: anchor, in: window)
+        }
+
+        /// The math's lines on screen, in screen coordinates: from the wrapped line its start is on
+        /// to the one its end is on (a long paragraph wraps, so a source line can be many screen
+        /// lines). Nil when the math is scrolled out of view.
+        private func previewAnchor(_ range: NSRange, display: Bool, caret: Int) -> NSRect? {
+            guard let textView, let layoutManager = textView.layoutManager, let container = textView.textContainer,
+                  range.length > 0 else { return nil }
+            let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphs.length > 0 else { return nil }
+            let origin = textView.textContainerOrigin
+            var top = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+            var bottom = layoutManager.lineFragmentUsedRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
+            top.origin.x += origin.x; top.origin.y += origin.y
+            bottom.origin.x += origin.x; bottom.origin.y += origin.y
+            let lines = top.union(bottom)   // flipped view: top.minY is the first line's top
+            guard lines.intersects(textView.visibleRect) else { return nil }
+            let caretGlyph = layoutManager.glyphIndexForCharacter(at: min(caret, max(0, textView.string.utf16.count - 1)))
+            let caretX = layoutManager.boundingRect(forGlyphRange: NSRange(location: caretGlyph, length: 0), in: container).minX + origin.x
+            let x = display ? top.minX + 24 : caretX - 20
+            let inView = NSRect(x: x, y: lines.minY, width: 1, height: lines.height)
+            guard let window = textView.window else { return nil }
+            return window.convertToScreen(textView.convert(inView, to: nil))
+        }
+
+        // MARK: Git change bars
+
+        @objc func gitCommitted(_ note: Notification) { reloadCommitted() }
+
+        /// Reads the open file's committed text (in the background), then diffs.
+        func reloadCommitted() {
+            guard let buffer else { return }
+            gitGeneration += 1
+            let generation = gitGeneration
+            let url = buffer.url
+            // Very large files (a bibliography like cryptobib) get no change bars.
+            guard buffer.storage.length < 4_000_000 else { committed = nil; scheduleGitDiff(); return }
+            Self.gitQueue.async { [weak self] in
+                let text = GitLineChanges.committedText(of: url)
+                DispatchQueue.main.async {
+                    guard let self, self.gitGeneration == generation, self.buffer?.url == url else { return }
+                    self.committed = text.map { (url, GitLineChanges.lines($0)) }
+                    self.scheduleGitDiff(delay: 0)
+                }
+            }
+        }
+
+        /// Diffs the text against the committed lines after a short pause in typing.
+        func scheduleGitDiff(delay: TimeInterval = 0.3) {
+            gitDiffWork?.cancel()
+            guard let buffer, let committed, committed.url == buffer.url else {
+                if let textView, !textView.gitChanges.isEmpty { textView.gitChanges = GitLineChanges(); textView.refreshGutter() }
+                return
+            }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let buffer = self.buffer, buffer.url == committed.url else { return }
+                let text = buffer.storage.immutableText as String
+                let generation = self.gitGeneration
+                Self.gitQueue.async {
+                    let changes = GitLineChanges.compute(base: committed.lines, current: GitLineChanges.lines(text)) ?? GitLineChanges()
+                    DispatchQueue.main.async {
+                        guard self.gitGeneration == generation, self.buffer?.url == committed.url,
+                              let textView = self.textView, textView.gitChanges != changes else { return }
+                        textView.gitChanges = changes
+                        textView.refreshGutter()
+                    }
+                }
+            }
+            gitDiffWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+
+        @objc func editorScrolled(_ note: Notification) {
+            guard let preview, preview.isShown, let textView else { return }
+            let caret = textView.selectedRange().location
+            guard let region = textView.highlighter.mathRegion(at: caret),
+                  let anchor = previewAnchor(region.range, display: region.display, caret: caret) else { preview.hide(); return }
+            preview.move(anchorInScreen: anchor)
         }
 
         // MARK: Diagnostics
@@ -356,8 +442,9 @@ struct EditorView: NSViewRepresentable {
 
         /// The spell checker's language is app-wide: re-apply this project's when its window comes forward.
         @objc func windowBecameKey(_ notification: Notification) {
-            guard let window = notification.object as? NSWindow, window === textView?.window,
-                  let language else { return }
+            guard let window = notification.object as? NSWindow, window === textView?.window else { return }
+            reloadCommitted()
+            guard let language else { return }
             self.language = nil
             setLanguage(language)
         }

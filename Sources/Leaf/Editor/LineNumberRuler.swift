@@ -43,6 +43,7 @@ final class LineNumberRuler: NSRulerView {
         var line = highlighter.line(at: charRange.location)
         let lastLine = highlighter.line(at: NSMaxRange(charRange))
         let markers = editor.lineMarkers
+        let git = editor.gitChanges
         while line <= lastLine {
             let lineChars = highlighter.lineRange(line)
             let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: lineChars.location, length: 0),
@@ -69,6 +70,23 @@ final class LineNumberRuler: NSRulerView {
             let size = label.size(withAttributes: attrs)
             label.draw(at: NSPoint(x: ruleThickness - size.width - 10, y: y + baseline - font.ascender),
                        withAttributes: attrs)
+            if let kind = git.kinds[line] {
+                // The whole line, wrapped fragments included.
+                var bottom = fragment.maxY
+                if lineChars.location < length, lineChars.length > 1 {
+                    let lastGlyph = layoutManager.glyphIndexForCharacter(at: NSMaxRange(lineChars) - 1)
+                    bottom = layoutManager.lineFragmentRect(forGlyphAt: lastGlyph, effectiveRange: nil).maxY
+                }
+                (kind == .added ? NSColor.systemGreen : NSColor.systemOrange).setFill()
+                NSBezierPath(roundedRect: NSRect(x: 1, y: y + 1, width: 3, height: bottom - fragment.minY - 2),
+                             xRadius: 1.5, yRadius: 1.5).fill()
+            }
+            if git.deletedAbove.contains(line) { drawDeletion(atY: y) }
+            if line == lastLine, git.deletedAbove.contains(line + 1), lineChars.location < length {
+                let lastGlyph = layoutManager.glyphIndexForCharacter(at: max(lineChars.location, NSMaxRange(lineChars) - 1))
+                let end = layoutManager.lineFragmentRect(forGlyphAt: lastGlyph, effectiveRange: nil).maxY
+                drawDeletion(atY: convert(NSPoint(x: 0, y: end + inset), from: editor).y)
+            }
             if let severity = markers[line] {
                 let color: NSColor = severity == .error ? .systemRed : (severity == .warning ? .systemYellow : .systemBlue)
                 let dot = NSRect(x: 5, y: y + fragment.height / 2 - 3.5, width: 7, height: 7)
@@ -77,5 +95,16 @@ final class LineNumberRuler: NSRulerView {
             }
             line += 1
         }
+    }
+
+    /// A small red wedge on the boundary where lines were deleted.
+    private func drawDeletion(atY y: CGFloat) {
+        let wedge = NSBezierPath()
+        wedge.move(to: NSPoint(x: 0, y: y - 4))
+        wedge.line(to: NSPoint(x: 5, y: y))
+        wedge.line(to: NSPoint(x: 0, y: y + 4))
+        wedge.close()
+        NSColor.systemRed.setFill()
+        wedge.fill()
     }
 }
