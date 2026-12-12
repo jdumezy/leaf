@@ -255,6 +255,16 @@ pub unsafe extern "C" fn leaf_bib_set_file(
     }
 }
 
+/// Load directly into the allocation kept by the parser. A failed read leaves the index intact.
+/// # Safety
+/// `index` and the NUL-terminated UTF-8 `path` must be valid when present.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leaf_bib_load_file(index: *mut LeafBibIndex, path: *const c_char) {
+    if let (Some(index), Some(path)) = unsafe { (index.as_ref(), c_string(path)) } {
+        index.load_file(path.into_owned());
+    }
+}
+
 /// # Safety
 /// `index` and `path` must be valid for reads when present.
 #[unsafe(no_mangle)]

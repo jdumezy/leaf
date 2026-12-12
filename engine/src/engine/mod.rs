@@ -52,6 +52,7 @@ const HOT_AFTER_EDITS: u32 = 2;
 const HOT_SCAN_LINES: usize = 400;
 /// Reference refresh passes in a row that may change the auxiliary files before giving up.
 const MAX_REFRESH_PASSES: u32 = 3;
+const WATCH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Where TeX Live (MacTeX) and the system tools are, ahead of the inherited PATH: an app
 /// started from the Finder gets a minimal PATH.
@@ -378,13 +379,39 @@ impl Engine {
         matches!(self.head, Some((p, _)) if p == self.root_pid)
     }
 
-    /// Every 50 ms: the watchdog, the idle continue and the idle reference refresh.
+    fn refresh_due_when_idle(&self) -> bool {
+        self.refresh_wanted.is_some()
+            && self.head.is_none()
+            && self.parked.is_none()
+            && self.refresh.is_none()
+            && !self.pending_edits
+    }
+
+    /// The host can block on input until a watchdog check or idle action is due.
+    pub fn tick_wait(&self) -> Option<Duration> {
+        if self.dead {
+            return None;
+        }
+        let watch = WATCH_INTERVAL.saturating_sub(self.last_watch.elapsed());
+        let idle_ms = if self.parked.is_some() {
+            self.cfg.idle_continue_ms
+        } else if self.refresh_due_when_idle() {
+            Some(self.cfg.idle_continue_ms.unwrap_or(400))
+        } else {
+            None
+        };
+        Some(idle_ms.map_or(watch, |ms| {
+            watch.min(Duration::from_millis(ms).saturating_sub(self.last_edit.elapsed()))
+        }))
+    }
+
+    /// Run due watchdog, continue and reference refresh work.
     fn tick(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
         if self.dead {
             return out;
         }
-        if self.last_watch.elapsed() >= Duration::from_millis(200) {
+        if self.last_watch.elapsed() >= WATCH_INTERVAL {
             self.last_watch = Instant::now();
             if let Some(reason) = self.watchdog() {
                 self.shutdown();
@@ -398,12 +425,7 @@ impl Engine {
             }
         }
         // Idle and the last complete run wrote other auxiliary files than it read: refresh.
-        if self.refresh_wanted.is_some()
-            && self.head.is_none()
-            && self.parked.is_none()
-            && self.refresh.is_none()
-            && !self.pending_edits
-        {
+        if self.refresh_due_when_idle() {
             let idle = self.cfg.idle_continue_ms.unwrap_or(400);
             if self.last_edit.elapsed() >= Duration::from_millis(idle) {
                 out.extend(self.start_refresh());

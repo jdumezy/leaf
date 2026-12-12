@@ -90,6 +90,7 @@ void leaf_bib_free(LeafBibIndex *index);
 // Add or replace all entries coming from `path` (UTF-8 path, UTF-8 file contents).
 // @string definitions are shared across all files of the index (cryptobib keeps them in abbrev*.bib).
 void leaf_bib_set_file(LeafBibIndex *index, const char *path, const uint8_t *contents, size_t len);
+void leaf_bib_load_file(LeafBibIndex *index, const char *path);
 void leaf_bib_remove_file(LeafBibIndex *index, const char *path);
 size_t leaf_bib_count(const LeafBibIndex *index);
 

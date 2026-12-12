@@ -9,7 +9,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
 use normalize::clean;
-use parse::{AUTHOR, BOOKTITLE, CROSSREF, Entry, File, Form, JOURNAL, Parser, TITLE, Value, YEAR};
+use parse::{
+    AUTHOR, BOOKTITLE, CROSSREF, Entry, File, Form, JOURNAL, ParsedFile, Parser, TITLE, Value, YEAR,
+};
 use search::{Builder, Catalog};
 
 /// Bibliography index. Files are parsed by `set_file` on the caller's thread;
@@ -134,9 +136,25 @@ impl LeafBibIndex {
     }
 
     pub(crate) fn set_file(&self, path: String, contents: &[u8]) {
-        let file = Arc::new(File::parse(path, contents));
+        self.install(path, Cow::Borrowed(contents));
+    }
+
+    pub(crate) fn load_file(&self, path: String) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            self.install(path, Cow::Owned(bytes));
+        }
+    }
+
+    fn install(&self, path: String, contents: Cow<'_, [u8]>) {
+        let file = Arc::new(File {
+            path,
+            parsed: ParsedFile::shared(contents),
+        });
         let mut state = self.shared.lock();
         if let Some(existing) = state.files.iter_mut().find(|f| f.path == file.path) {
+            if Arc::ptr_eq(&existing.parsed, &file.parsed) {
+                return;
+            }
             *existing = file;
         } else {
             state.files.push(file);

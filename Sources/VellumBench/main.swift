@@ -18,6 +18,7 @@ let usage = """
       pages <pdf>                            render and text extraction per page
       firstpaint <pdf> [runs]                first image and sharp visible pages after opening
       live <base.pdf> <edit.pdf> <page> [runs] [--dark] [--image]   live PDF page updates
+      revisions <base.pdf> <revisions.pdf>       replace page 1 with successive distinct pages
       dllive <base.pdf> <edit.pdf> <page> [runs] [--dark]           live display-list updates
     """
 
@@ -38,6 +39,7 @@ case "gate": gate(args)
 case "pages": pages(args)
 case "firstpaint": firstPaint(args)
 case "live": live(args)
+case "revisions": revisions(args)
 case "dllive": displayListLive(args)
 default:
     print(usage)

@@ -132,3 +132,48 @@ func displayListLive(_ args: [String]) {
     print("damaged fraction of the page: median \(fractions.sorted()[fractions.count / 2])")
     print("phases (last run): \(view.lastLiveTimings)")
 }
+
+/// Use successive pages of a real PDF as distinct revisions, so a warm two-image cache
+/// cannot hide the cost of retaining old images while editing a page.
+func revisions(_ args: [String]) {
+    func usage() -> (cpuMS: Double, wakes: UInt64, footprintMiB: UInt64, residentMiB: UInt64) {
+        var info = rusage_info_v2()
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V2, $0)
+            }
+        }
+        precondition(status == 0)
+        var scale = mach_timebase_info_data_t()
+        mach_timebase_info(&scale)
+        let cpuMS = Double(info.ri_user_time + info.ri_system_time) * Double(scale.numer) / Double(scale.denom) / 1e6
+        return (cpuMS, info.ri_interrupt_wkups, info.ri_phys_footprint >> 20, info.ri_resident_size >> 20)
+    }
+    let data = readData(args[3])
+    let doc = VellumDocument(data: data)!
+    let view = makeView()
+    view.load(data: readData(args[2]), keepPosition: false)
+    spin(until: { (view.shownKey(0)?.pixelWidth ?? 0) > 1000 })
+    var times: [Double] = []
+    for (i, revision) in doc.pages.enumerated() {
+        let start = now()
+        var changed: Bool?
+        view.apply(page: 1, data: data, pdfPage: i + 1) { changed = $0 }
+        func presented() -> Bool {
+            guard changed != nil, let shown = view.shownKey(0) else { return false }
+            return shown.content.fingerprint == revision.fingerprint
+                && shown.pixelWidth == Int((view.pageFrames[0].width * 2).rounded())
+        }
+        spin(until: presented)
+        precondition(presented(), "live page update timed out")
+        if changed == true { times.append(now() - start) }
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+    let idle = usage()
+    RunLoop.main.run(until: Date().addingTimeInterval(3))
+    let end = usage()
+    print("settled footprint \(end.footprintMiB) MiB, RSS \(end.residentMiB) MiB, "
+          + "idle 3 s: \(end.cpuMS - idle.cpuMS) ms CPU, \(end.wakes - idle.wakes) interrupt wakeups")
+    print("live replacements to sharp image: \(stats(times))")
+    print("cache after editing: \(view.cache.count) images, \(view.cache.bytes >> 20) MiB")
+}
