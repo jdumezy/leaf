@@ -198,3 +198,61 @@ fn fuzz_bib_index() {
         unsafe { leaf_bib_free(index_ptr) };
     }
 }
+
+/// Retokenizing from a checkpoint before an edit, up to a checkpoint that resyncs with the
+/// earlier scan, then splicing, gives exactly a full scan of the edited text. Checks the
+/// checkpoint claim the editor relies on, and the math lookup from a checkpoint.
+#[test]
+fn fuzz_incremental_tokenize_matches_full_scan() {
+    fn scan(text: &[u16], start: usize, min_end: usize, stops: &[u32], spacing: usize) -> (Vec<LeafToken>, Vec<u32>, usize) {
+        let (mut tokens, mut marks) = (Vec::new(), Vec::new());
+        let end = latex::tokenize_from(text, start, min_end, stops, spacing, |t| tokens.push(t), |p| marks.push(p));
+        (tokens, marks, end)
+    }
+    let mut rng = Rng(0x5eed_1234_abcd_0001);
+    for round in 0..150_000 {
+        let spacing = 1 + rng.below(8);
+        let old = random_text(&mut rng);
+        let (old_tokens, old_marks, end) = scan(&old, 0, 0, &[], spacing);
+        assert_eq!(end, old.len());
+        assert_eq!(old_tokens, tokens(&old), "full scan differs from leaf_tokenize, round {round}");
+
+        // An edit: replace [at, at + removed) with a random piece.
+        let at = rng.below(old.len() + 1);
+        let removed = rng.below(old.len() - at + 1).min(12);
+        let inserted = random_text(&mut rng);
+        let inserted = &inserted[..inserted.len().min(rng.below(16))];
+        let mut new = old[..at].to_vec();
+        new.extend_from_slice(inserted);
+        new.extend_from_slice(&old[at + removed..]);
+        let delta = inserted.len() as i64 - removed as i64;
+        let new_end = at + inserted.len();
+
+        // A token before a checkpoint can depend on a few characters after it (the letter that
+        // would extend a command, the blank line that closes math): restart well before the edit.
+        let start = old_marks.iter().rev().find(|&&m| (m as usize) + 64 <= at).map_or(0, |&m| m as usize);
+        let stops: Vec<u32> = old_marks
+            .iter()
+            .filter(|&&m| m as usize >= at + removed)
+            .map(|&m| (m as i64 + delta) as u32)
+            .collect();
+        let (window, _, sync) = scan(&new, start, new_end, &stops, spacing);
+        let old_sync = (sync as i64 - delta) as usize;
+        let mut spliced: Vec<LeafToken> = old_tokens.iter().copied().filter(|t| (t.start as usize) < start).collect();
+        spliced.extend(window);
+        spliced.extend(
+            old_tokens
+                .iter()
+                .filter(|t| t.start as usize >= old_sync && sync < new.len())
+                .map(|t| LeafToken { start: (t.start as i64 + delta) as u32, ..*t }),
+        );
+        assert_eq!(spliced, tokens(&new), "round {round}: start {start}, sync {sync}");
+
+        // Math lookup from the last checkpoint at or before an offset matches a full scan.
+        let (_, new_marks, _) = scan(&new, 0, 0, &[], spacing);
+        let offset = rng.below(new.len() + 1);
+        // Strictly before: a caret at the end of a math run counts as inside it.
+        let from = new_marks.iter().rev().find(|&&m| (m as usize) < offset).map_or(0, |&m| m as usize);
+        assert_eq!(latex::math_at_from(&new, from, offset), latex::scan_math_at(&new, offset), "round {round}: math at {offset}");
+    }
+}

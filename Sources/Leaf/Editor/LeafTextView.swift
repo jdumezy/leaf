@@ -30,6 +30,10 @@ final class LeafTextView: NSTextView {
         layoutManager.addTextContainer(container)
 
         let textView = LeafTextView(frame: .zero, textContainer: container)
+        textView.highlighter.onDamage = { [weak textView] in
+            guard let textView else { return }
+            textView.setNeedsDisplay(textView.visibleRect)
+        }
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
@@ -154,13 +158,13 @@ final class LeafTextView: NSTextView {
 
     /// Inline error messages at the end of their line, like Xcode / Overleaf.
     override func draw(_ dirtyRect: NSRect) {
-        if highlighter.needsMarkdownPaint, let layoutManager, let textContainer {
+        if highlighter.needsPaint, let layoutManager, let textContainer {
             let origin = textContainerOrigin
             let rect = dirtyRect.intersection(visibleRect).offsetBy(dx: -origin.x, dy: -origin.y)
             if !rect.isEmpty {
                 let glyphs = layoutManager.glyphRange(forBoundingRect: rect, in: textContainer)
                 let chars = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-                highlighter.paintMarkdown(layoutManager, visible: chars)
+                highlighter.paint(layoutManager, visible: chars)
             }
         }
         super.draw(dirtyRect)

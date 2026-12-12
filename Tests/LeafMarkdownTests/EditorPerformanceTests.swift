@@ -16,16 +16,15 @@ final class EditorPerformanceTests: XCTestCase {
         highlighter.markdown = MarkdownHighlight()
         highlighter.update(layoutManager: layout, text: storage.mutableString, full: true)
         let visible = NSRange(location: 0, length: 2400)
-        highlighter.paintMarkdown(layout, visible: visible)
+        highlighter.paint(layout, visible: visible)
         var times = [Double]()
         for i in 0..<100 {
             let start = DispatchTime.now().uptimeNanoseconds
             // Alternate between a fence and ordinary text, invalidating the rest of the document.
             let mark = NSRange(location: 0, length: 1)
             storage.replaceCharacters(in: mark, with: i.isMultiple(of: 2) ? "x" : "~")
-            highlighter.markdownEdited(storage.mutableString, range: mark, delta: 0)
-            highlighter.update(layoutManager: layout, text: storage.mutableString, full: false)
-            highlighter.paintMarkdown(layout, visible: visible)
+            highlighter.edited(storage.mutableString, range: mark, delta: 0)
+            highlighter.paint(layout, visible: visible)
             times.append(Double(DispatchTime.now().uptimeNanoseconds-start)/1e6)
         }
         let sorted = times.sorted()
@@ -33,7 +32,7 @@ final class EditorPerformanceTests: XCTestCase {
         XCTAssertLessThan(sorted[95], 4)
         #endif
         print("Markdown TextKit structural edit \(storage.length) UTF-16 units: median \(sorted[50]) ms, p95 \(sorted[95]) ms, max \(sorted[99]) ms")
-        XCTAssertTrue(highlighter.needsMarkdownPaint)
+        XCTAssertTrue(highlighter.needsPaint)
     }
 }
 

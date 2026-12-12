@@ -182,17 +182,7 @@ final class ProjectModel {
         lastChange = nil
         let text = buffer.storage.mutableString
         let start = min(change.range.location, text.length)
-        var line = 1
-        var i = 0
-        // Count line breaks before the edit (fast enough per keystroke for book-length files).
-        let chunk = 4096
-        var units = [unichar](repeating: 0, count: chunk)
-        while i < start {
-            let n = min(chunk, start - i)
-            text.getCharacters(&units, range: NSRange(location: i, length: n))
-            for k in 0..<n where units[k] == 10 { line += 1 }
-            i += n
-        }
+        let line = buffer.lineLookup?(start) ?? Self.countLines(text, upTo: start)
         let added = change.text.utf16.reduce(0) { $0 + ($1 == 10 ? 1 : 0) }
         let last = line + added + Self.linesToParagraphEnd(text, from: min(start + (change.text as NSString).length, text.length))
         let now = Date()
@@ -206,6 +196,21 @@ final class ProjectModel {
     /// TeX reports an unfinished argument (a half-typed \cite{) where the paragraph ends, so a
     /// hold runs from the edited line to its paragraph's end. Lines from the one holding `from`
     /// to the paragraph's first blank line (included), at most 40.
+    /// 1-based line of `offset`, counting line breaks (when no editor shows the buffer).
+    static func countLines(_ text: NSString, upTo offset: Int) -> Int {
+        var line = 1
+        var i = 0
+        let chunk = 4096
+        var units = [unichar](repeating: 0, count: chunk)
+        while i < offset {
+            let n = min(chunk, offset - i)
+            text.getCharacters(&units, range: NSRange(location: i, length: n))
+            for k in 0..<n where units[k] == 10 { line += 1 }
+            i += n
+        }
+        return line
+    }
+
     static func linesToParagraphEnd(_ text: NSString, from: Int) -> Int {
         var pos = from
         var ahead = 0
@@ -280,8 +285,10 @@ final class ProjectModel {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             guard buffer.save() else { return }
-            let text = buffer.storage.string
-            if text.contains("\\bibliography") || text.contains("\\addbibresource") { self.reindexBibliographies() }
+            if buffer.url.pathExtension.lowercased() == "tex" {
+                let text = buffer.storage.string
+                if text.contains("\\bibliography") || text.contains("\\addbibresource") { self.reindexBibliographies() }
+            }
             guard self.settings.liveCompile, !self.isCompletingCitation else { return }
             if self.live.state == .live {
                 // The live engine already shows the edit; latexmk (final PDF, SyncTeX, references)

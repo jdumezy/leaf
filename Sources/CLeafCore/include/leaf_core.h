@@ -37,6 +37,27 @@ typedef struct {
 // Returns the total number of tokens; if it is > cap, call again with a bigger buffer.
 size_t leaf_tokenize(const uint16_t *text, size_t len, LeafToken *out, size_t cap);
 
+// Incremental tokenizing. A checkpoint is a position where the scanner holds no state (no open
+// math or verbatim): scanning from it gives exactly the tokens a scan from the start gives after it.
+typedef struct {
+    size_t tokens;       // total tokens (may exceed cap: call again with a bigger buffer)
+    size_t checkpoints;  // total checkpoints (may exceed checkpoint_cap)
+    size_t end;          // where the scan stopped: a stop position, or len
+} LeafTokenizeResult;
+
+// Tokenize from `start` (0, or a checkpoint of an earlier scan whose text before it is unchanged).
+// Reports checkpoints at least `spacing` apart, and stops at the first checkpoint >= min_end found in
+// `stops` (sorted; checkpoints of the earlier scan after the edit, shifted to the new text): from
+// there the earlier tokens, shifted, still hold. Pass no stops to scan to the end.
+void leaf_tokenize_from(const uint16_t *text, size_t len, size_t start, size_t min_end,
+                        const uint32_t *stops, size_t stop_count, size_t spacing,
+                        LeafToken *out, size_t cap, uint32_t *checkpoints, size_t checkpoint_cap,
+                        LeafTokenizeResult *result);
+
+// Like leaf_math_region_at, scanning from `start`: 0 or a checkpoint strictly before `offset`.
+int leaf_math_region_from(const uint16_t *text, size_t len, size_t start, size_t offset,
+                          uint32_t *content_start, uint32_t *content_len, int *is_display);
+
 // Math region containing UTF-16 offset `offset` (a caret position: offset == end of region counts as inside).
 // On success returns 1 and sets the content range (excluding delimiters) and whether it is display math.
 // Returns 0 if the offset is not inside math.

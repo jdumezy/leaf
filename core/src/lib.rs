@@ -85,6 +85,105 @@ pub unsafe extern "C" fn leaf_tokenize(
     count
 }
 
+/// Counts from `leaf_tokenize_from`: totals (may exceed the capacities) and where it stopped.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LeafTokenizeResult {
+    pub tokens: usize,
+    pub checkpoints: usize,
+    pub end: usize,
+}
+
+/// # Safety
+/// `text` and `stops` must designate valid buffers of the indicated lengths when present; `out`
+/// and `checkpoints` must be writable for their capacities, and `result` writable, when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn leaf_tokenize_from(
+    text: *const u16,
+    len: usize,
+    start: usize,
+    min_end: usize,
+    stops: *const u32,
+    stop_count: usize,
+    spacing: usize,
+    out: *mut LeafToken,
+    cap: usize,
+    checkpoints: *mut u32,
+    checkpoint_cap: usize,
+    result: *mut LeafTokenizeResult,
+) {
+    let text = unsafe { utf16(text, len) };
+    let stops = unsafe { buffer(stops, stop_count) }.unwrap_or(&[]);
+    let cap = if out.is_null() || !out.is_aligned() {
+        0
+    } else {
+        cap.min(isize::MAX as usize / mem::size_of::<LeafToken>())
+    };
+    let checkpoint_cap = if checkpoints.is_null() || !checkpoints.is_aligned() {
+        0
+    } else {
+        checkpoint_cap.min(isize::MAX as usize / mem::size_of::<u32>())
+    };
+    let (mut count, mut marks) = (0, 0);
+    let end = latex::tokenize_from(
+        text,
+        start.min(text.len()),
+        min_end,
+        stops,
+        spacing,
+        |token| {
+            if count < cap {
+                unsafe { out.add(count).write(token) };
+            }
+            count += 1;
+        },
+        |position| {
+            if marks < checkpoint_cap {
+                unsafe { checkpoints.add(marks).write(position) };
+            }
+            marks += 1;
+        },
+    );
+    if !result.is_null() && result.is_aligned() {
+        unsafe {
+            result.write(LeafTokenizeResult {
+                tokens: count,
+                checkpoints: marks,
+                end,
+            })
+        };
+    }
+}
+
+/// # Safety
+/// `text` must designate a valid UTF-16 buffer when present. Each non-null output must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leaf_math_region_from(
+    text: *const u16,
+    len: usize,
+    start: usize,
+    offset: usize,
+    content_start: *mut u32,
+    content_len: *mut u32,
+    is_display: *mut c_int,
+) -> c_int {
+    let text = unsafe { utf16(text, len) };
+    let Some((range, display)) = latex::math_at_from(text, start, offset) else {
+        return 0;
+    };
+    if !content_start.is_null() && content_start.is_aligned() {
+        unsafe { content_start.write(range.start as u32) };
+    }
+    if !content_len.is_null() && content_len.is_aligned() {
+        unsafe { content_len.write(range.len() as u32) };
+    }
+    if !is_display.is_null() && is_display.is_aligned() {
+        unsafe { is_display.write(c_int::from(display)) };
+    }
+    1
+}
+
 /// # Safety
 /// `text` must designate a valid UTF-16 buffer when present. Each non-null output must be writable.
 #[unsafe(no_mangle)]

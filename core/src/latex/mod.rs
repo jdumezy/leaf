@@ -12,7 +12,7 @@ pub(crate) use macros::macros;
 pub(crate) use outline::outline;
 #[cfg(test)]
 pub(crate) use tokens::{cached_math_at, scan_math_at};
-pub(crate) use tokens::{math_at, tokenize};
+pub(crate) use tokens::{math_at, math_at_from, tokenize, tokenize_from};
 
 use std::ops::Range;
 
@@ -411,6 +411,23 @@ impl<'a> Scanner<'a> {
             verbatim_inline: None,
             verbatim_argument: None,
         }
+    }
+
+    /// A scanner that starts at `pos` with no state: equivalent to a scan from the start only
+    /// where that scan was neutral at `pos` (see `is_neutral`).
+    fn at(text: &'a [u16], pos: usize) -> Self {
+        Self {
+            pos: pos.min(text.len()),
+            ..Self::new(text)
+        }
+    }
+
+    /// No open math, no pending verbatim: what comes next depends only on the text from `pos`.
+    fn is_neutral(&self) -> bool {
+        self.math.is_none()
+            && self.verbatim_env.is_none()
+            && self.verbatim_inline.is_none()
+            && self.verbatim_argument.is_none()
     }
 
     fn token(&mut self, end: usize, kind: u8) -> Event {

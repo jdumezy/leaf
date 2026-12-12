@@ -12,6 +12,12 @@ final class TextBuffer {
     let undoManager = UndoManager()
     /// Text as last read from or written to disk: the common base for merges.
     private(set) var diskText: String
+    /// The text version (see StorageObserver.version) that matches the disk. Comparing versions
+    /// instead of text keeps the dirty check and autosave instant on 40 MB bibliographies.
+    private var savedVersion = 0
+    /// The file's modification date and size when last read or written: unchanged means no need
+    /// to read the file back before saving.
+    private var diskStamp: DiskStamp?
     /// The file's encoding, kept on save (UTF-8 unless the file wasn't valid UTF-8).
     private(set) var encoding: String.Encoding
     var selectedRange = NSRange(location: 0, length: 0)
@@ -40,6 +46,26 @@ final class TextBuffer {
         self.encoding = encoding
         self.storage = NSTextStorage(string: text)
         storage.delegate = observer
+        diskStamp = Self.stamp(of: url)
+    }
+
+    private struct DiskStamp: Equatable {
+        var modified: Date?
+        var size: Int?
+    }
+
+    private static func stamp(of url: URL) -> DiskStamp? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path) else { return nil }
+        return DiskStamp(modified: attributes[.modificationDate] as? Date, size: (attributes[.size] as? NSNumber)?.intValue)
+    }
+
+    /// The file may differ from `diskText` (written by someone else since we last read or wrote it).
+    private var diskMayHaveChanged: Bool { diskStamp == nil || Self.stamp(of: url) != diskStamp }
+
+    /// The storage now matches the disk.
+    private func markSaved() {
+        savedVersion = observer.version
+        diskStamp = Self.stamp(of: url)
     }
 
     var isMarkdown: Bool { url.pathExtension.lowercased() == "md" }
@@ -53,12 +79,16 @@ final class TextBuffer {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
-    var markdownEditorEdit: ((NSString, NSRange, Int) -> Void)? {
-        didSet { observer.markdownEdit = markdownEditorEdit }
+    /// The attached editor's view of each edit: (text, new range, change in length).
+    var editorEdit: ((NSString, NSRange, Int) -> Void)? {
+        didSet { observer.editorEdit = editorEdit }
     }
 
+    /// The attached editor's line table: 1-based line of a UTF-16 offset, without scanning the text.
+    var lineLookup: ((Int) -> Int)?
+
     var text: String { storage.string }
-    var isDirty: Bool { storage.string != diskText }
+    var isDirty: Bool { observer.version != savedVersion }
 
     /// Follows a rename or move of the file (unsaved edits stay and are saved at the new place).
     func moved(to newURL: URL) { url = newURL }
@@ -85,9 +115,9 @@ final class TextBuffer {
     @discardableResult
     func save() -> Bool {
         guard !isClosed, !hasConflict else { return false }
+        guard isDirty else { return false }
         var text = storage.string
-        guard text != diskText else { return false }
-        if let disk = readDisk(), disk != diskText {
+        if diskMayHaveChanged, let disk = readDisk(), disk != diskText {
             // Changed on disk since we last read it: merge instead of overwriting.
             guard let merged = Merge3.merge(base: diskText, ours: text, theirs: disk) else {
                 markConflict()
@@ -112,6 +142,7 @@ final class TextBuffer {
         do {
             try data.write(to: url.resolvingSymlinksInPath(), options: .atomic)
             diskText = text
+            markSaved()
             return true
         } catch {
             NSSound.beep()
@@ -123,11 +154,15 @@ final class TextBuffer {
     /// Returns true if the buffer was updated. Unsaved local edits are merged with the disk's.
     @discardableResult
     func reloadFromDiskIfChanged() -> Bool {
-        guard !isClosed, let disk = readDisk(), disk != diskText else { return false }
+        guard !isClosed, diskMayHaveChanged, let disk = readDisk() else { return false }
+        guard disk != diskText else {
+            diskStamp = Self.stamp(of: url)   // touched, same text
+            return false
+        }
         guard isDirty else {
             diskText = disk
-            guard disk != storage.string else { return false }
-            replaceAll(with: disk)
+            if disk != storage.string { replaceAll(with: disk) }
+            markSaved()
             return true
         }
         guard let merged = Merge3.merge(base: diskText, ours: storage.string, theirs: disk) else {
@@ -147,8 +182,9 @@ final class TextBuffer {
         diskText = disk
         if keepMine {
             _ = write(storage.string)
-        } else if disk != storage.string {
-            replaceAll(with: disk)
+        } else {
+            if disk != storage.string { replaceAll(with: disk) }
+            markSaved()
         }
     }
 
@@ -188,13 +224,16 @@ final class TextBuffer {
 
     /// Reports each processed edit of the storage as (range before the edit, new text).
     private final class StorageObserver: NSObject, NSTextStorageDelegate {
-        var markdownEdit: ((NSString, NSRange, Int) -> Void)?
+        var editorEdit: ((NSString, NSRange, Int) -> Void)?
         var onChange: ((NSRange, String) -> Void)?
+        /// Bumped on every change to the characters.
+        private(set) var version = 0
 
         func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
                          range editedRange: NSRange, changeInLength delta: Int) {
             guard editedMask.contains(.editedCharacters) else { return }
-            markdownEdit?(textStorage.mutableString, editedRange, delta)
+            version += 1
+            editorEdit?(textStorage.mutableString, editedRange, delta)
             guard let onChange else { return }
             let old = NSRange(location: editedRange.location, length: editedRange.length - delta)
             onChange(old, textStorage.mutableString.substring(with: editedRange))

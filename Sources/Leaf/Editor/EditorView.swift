@@ -101,16 +101,22 @@ struct EditorView: NSViewRepresentable {
                 textView.vim?.finishEditing()
                 old.selectedRange = textView.selectedRange()
                 old.scrollY = textView.enclosingScrollView?.contentView.bounds.origin.y ?? 0
-                old.markdownEditorEdit = nil
+                old.editorEdit = nil
+                old.lineLookup = nil
                 old.storage.removeLayoutManager(layoutManager)
             }
             self.buffer = buffer
+            // Spelling marks in a bibliography are only names and keys, and checking a 40 MB file
+            // makes AppKit copy large stretches of it.
+            let spellCheck = buffer.url.pathExtension.lowercased() != "bib" && buffer.storage.length < 4_000_000
+            if textView.isContinuousSpellCheckingEnabled != spellCheck { textView.isContinuousSpellCheckingEnabled = spellCheck }
             let highlighter = textView.highlighter
             highlighter.markdown = buffer.isMarkdown ? MarkdownHighlight() : nil
+            buffer.editorEdit = { [weak highlighter] text, range, delta in
+                highlighter?.edited(text, range: range, delta: delta)
+            }
+            buffer.lineLookup = { [weak highlighter] offset in (highlighter?.line(at: offset) ?? 0) + 1 }
             if buffer.isMarkdown {
-                buffer.markdownEditorEdit = { [weak highlighter] text, range, delta in
-                    highlighter?.markdownEdited(text, range: range, delta: delta)
-                }
                 textView.inlineErrors = [:]
                 textView.lineMarkers = [:]
             }
@@ -150,7 +156,8 @@ struct EditorView: NSViewRepresentable {
             commands?.hide()
             if let textView, let layoutManager = textView.layoutManager, let buffer {
                 buffer.selectedRange = textView.selectedRange()
-                buffer.markdownEditorEdit = nil
+                buffer.editorEdit = nil
+                buffer.lineLookup = nil
                 buffer.storage.removeLayoutManager(layoutManager)
             }
         }
@@ -160,8 +167,7 @@ struct EditorView: NSViewRepresentable {
         func undoManager(for view: NSTextView) -> UndoManager? { buffer?.undoManager }
 
         func textDidChange(_ notification: Notification) {
-            guard let textView, let layoutManager = textView.layoutManager, let buffer else { return }
-            textView.highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: false)
+            guard let textView, let buffer else { return }
             buffer.noteEdit()
             updateCaretPosition()   // the selection changed before the line table was updated
             textView.refreshGutter()
@@ -249,7 +255,7 @@ struct EditorView: NSViewRepresentable {
             guard let textView, textView.highlighter.markdown == nil, let window = textView.window, textView.selectedRange().length == 0,
                   completion?.isVisible != true else { preview.hide(); return }
             let caret = textView.selectedRange().location
-            guard let region = Core.mathRegion(textView.highlighter.units, at: caret), region.range.length > 0 else {
+            guard let region = textView.highlighter.mathRegion(at: caret), region.range.length > 0 else {
                 preview.hide(); return
             }
             let ns = textView.string as NSString

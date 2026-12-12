@@ -3,30 +3,49 @@ import LeafMarkdown
 
 /// Syntax colouring with NSLayoutManager temporary attributes (no storage edits, no undo noise,
 /// no re-layout). LaTeX uses the Rust tokenizer and Markdown follows edited paragraph and fence boundaries.
+///
+/// Colour is painted lazily: an edit or a new document only marks text as damaged, and `paint`
+/// colours the damaged text that is on screen (from `draw`). Opening a 40 MB bibliography then
+/// colours one screen, not every token. LaTeX tokens are kept up to date per edit by rescanning from
+/// a tokenizer checkpoint before the edit until the scan meets the earlier one again.
 final class Highlighter {
     var markdown: MarkdownHighlight? {
-        didSet { markdownDamage = IndexSet() }
+        didSet { damage = IndexSet() }
     }
-    private var markdownDamage = IndexSet()
-    var needsMarkdownPaint: Bool { !markdownDamage.isEmpty }
+    /// Text whose colours are stale: painted when it comes on screen.
+    private var damage = IndexSet()
+    var needsPaint: Bool { !damage.isEmpty }
+    /// Called when text was damaged outside an edit's own range, so the view redraws what it shows.
+    var onDamage: (() -> Void)?
 
-    func markdownEdited(_ text: NSString, range: NSRange, delta: Int) {
-        guard let markdown else { return }
+    /// Reports an edit of the storage (from its delegate, before layout managers process it):
+    /// `range` is the new text, `delta` the change in length.
+    func edited(_ text: NSString, range: NSRange, delta: Int) {
         let oldEnd = NSMaxRange(range) - delta
-        markdownDamage.remove(integersIn: range.location..<oldEnd)
-        markdownDamage.shift(startingAt: oldEnd, by: delta)
-        let dirty = markdown.update(text, edited: range, delta: delta)
-        markdownDamage.insert(integersIn: dirty.location..<NSMaxRange(dirty))
+        damage.remove(integersIn: range.location..<oldEnd)
+        damage.shift(startingAt: oldEnd, by: delta)
+        if let markdown {
+            let dirty = markdown.update(text, edited: range, delta: delta)
+            damage.insert(integersIn: dirty.location..<NSMaxRange(dirty))
+        } else {
+            latexEdited(text, range: range, delta: delta)
+        }
+        onDamage?()
     }
 
-    /// Opening a fence can invalidate thousands of lines. Paint damaged text as it enters the viewport.
-    func paintMarkdown(_ layout: NSLayoutManager, visible: NSRange) {
-        guard let markdown, visible.length > 0 else { return }
+    /// Colours the damaged text in `visible` (character range on screen).
+    func paint(_ layout: NSLayoutManager, visible: NSRange) {
+        guard visible.length > 0, !damage.isEmpty else { return }
         let visibleOffsets = visible.location..<NSMaxRange(visible)
-        let damage = markdownDamage.intersection(IndexSet(integersIn: visibleOffsets))
-        markdownDamage.subtract(damage)
-        for offsets in damage.rangeView {
-            paintMarkdown(layout, range: NSRange(offsets), index: markdown)
+        let due = damage.intersection(IndexSet(integersIn: visibleOffsets))
+        guard !due.isEmpty else { return }
+        damage.subtract(due)
+        for offsets in due.rangeView {
+            if let markdown {
+                paintMarkdown(layout, range: NSRange(offsets), index: markdown)
+            } else {
+                apply(layoutManager: layout, in: NSRange(offsets))
+            }
         }
     }
 
@@ -53,6 +72,12 @@ final class Highlighter {
     private(set) var tokens: [Core.Token] = []
     private(set) var units: [UInt16] = []
     private(set) var lineStarts: [Int] = [0]
+    /// Tokenizer checkpoints (positions where it holds no state), sorted.
+    private var checkpoints: [Int] = []
+    private static let checkpointSpacing = 512
+    /// A token can depend on a few characters after a checkpoint (the letter that would extend a
+    /// command, the blank line that closes math): rescans start at least this far before an edit.
+    private static let restartMargin = 1024
 
     /// A quiet palette: prose stays in the normal text colour, markup is softly tinted, and only
     /// structure (sections), math and TODO/FIX stand out. Each colour has a light and a dark variant
@@ -92,94 +117,134 @@ final class Highlighter {
         static let verbatim = dynamic(light: 0x7A5A44, dark: 0xC9A88E)       // muted clay
     }
 
-    /// Recomputes tokens and recolours what changed. Pass `full` after switching storage.
+    /// Rebuilds the tokens, line table and colours of the whole text: after switching storage or a
+    /// replacement from outside. Edits made in the editor arrive through `edited` instead.
     func update(layoutManager: NSLayoutManager, text: NSString, full: Bool) {
         if let markdown {
-            if full { markdownDamage = IndexSet(integersIn: 0..<NSMaxRange(markdown.reset(text))) }
+            if full { damage = IndexSet(integersIn: 0..<NSMaxRange(markdown.reset(text))) }
             return
         }
-        let newUnits = Core.utf16(text)
-        let newTokens = Core.tokenize(newUnits)
-        let oldTokens = full ? [] : tokens
-        let delta = newUnits.count - units.count
-        // The edited span itself (common prefix/suffix of the text): always recoloured, since a new
-        // token can have the same range and kind as the old one it replaced.
-        var editStart = 0
-        var editEnd = newUnits.count
-        if !full {
-            newUnits.withUnsafeBufferPointer { new in
-                units.withUnsafeBufferPointer { old in
-                    let limit = min(new.count, old.count)
-                    while editStart < limit, new[editStart] == old[editStart] { editStart += 1 }
-                    var suffix = 0
-                    while suffix < limit - editStart, new[new.count - 1 - suffix] == old[old.count - 1 - suffix] { suffix += 1 }
-                    editEnd = new.count - suffix
-                }
-            }
-        }
-        units = newUnits
-        lineStarts = Self.computeLineStarts(newUnits)
+        guard full else { return }
+        units = Core.utf16(text)
+        let result = Core.tokenize(units, from: 0, minEnd: 0, stops: [], spacing: Self.checkpointSpacing,
+                                   expectedTokens: units.count / 6, expectedCheckpoints: units.count / Self.checkpointSpacing + 16)
+        tokens = result.tokens
+        checkpoints = result.checkpoints
+        lineStarts = Self.computeLineStarts(units)
+        let all = NSRange(location: 0, length: units.count)
+        layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
+        layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: all)
+        damage = IndexSet(integersIn: 0..<units.count)
+        onDamage?()
+    }
 
-        let length = newUnits.count
-        var range: NSRange
-        if full || oldTokens.isEmpty {
-            range = NSRange(location: 0, length: length)
-        } else {
-            var first = 0
-            while first < oldTokens.count, first < newTokens.count,
-                  oldTokens[first].range == newTokens[first].range, oldTokens[first].kind == newTokens[first].kind {
-                first += 1
-            }
-            var oldLast = oldTokens.count - 1
-            var newLast = newTokens.count - 1
-            while oldLast >= first, newLast >= first,
-                  oldTokens[oldLast].range.location + delta == newTokens[newLast].range.location,
-                  oldTokens[oldLast].range.length == newTokens[newLast].range.length,
-                  oldTokens[oldLast].kind == newTokens[newLast].kind {
-                oldLast -= 1
-                newLast -= 1
-            }
-            let start = min(
-                first < newTokens.count ? newTokens[first].range.location : length,
-                first < oldTokens.count ? oldTokens[first].range.location : length,
-                first > 0 ? NSMaxRange(newTokens[first - 1].range) : 0
-            )
-            var end = newLast >= first ? NSMaxRange(newTokens[newLast].range) : start
-            if newLast + 1 < newTokens.count { end = max(end, newTokens[newLast + 1].range.location) } else { end = length }
-            if oldLast >= first { end = max(end, min(length, NSMaxRange(oldTokens[oldLast].range) + delta)) }
-            let lower = max(0, min(start, editStart, length))
-            let upper = min(length, max(end, editEnd))
-            range = NSRange(location: lower, length: max(0, upper - lower))
+    private func latexEdited(_ text: NSString, range: NSRange, delta: Int) {
+        let location = range.location
+        let oldEnd = NSMaxRange(range) - delta
+        guard location <= units.count, oldEnd <= units.count, text.length == units.count + delta else {
+            // Out of step (should not happen): start over from the text.
+            rebuildTokens(text)
+            return
         }
-        tokens = newTokens
-        apply(layoutManager: layoutManager, in: range)
+        // Text copy and line table, patched around the edit.
+        var inserted = [UInt16](repeating: 0, count: range.length)
+        text.getCharacters(&inserted, range: range)
+        units.replaceSubrange(location..<oldEnd, with: inserted)
+        let firstLine = Self.firstIndex(in: lineStarts, after: location)
+        let lastLine = Self.firstIndex(in: lineStarts, after: oldEnd)
+        if delta != 0 {
+            for i in lastLine..<lineStarts.count { lineStarts[i] += delta }
+        }
+        var newStarts: [Int] = []
+        for (i, unit) in inserted.enumerated() where unit == 10 { newStarts.append(location + i + 1) }
+        lineStarts.replaceSubrange(firstLine..<lastLine, with: newStarts)
+
+        // Tokens: rescan from a checkpoint well before the edit until the scan meets one of the
+        // earlier checkpoints after it, then splice.
+        let restart = checkpoints.last(where: { $0 + Self.restartMargin <= location }) ?? 0
+        let firstStop = Self.firstIndex(in: checkpoints, atOrAfter: oldEnd)
+        let stops = checkpoints[firstStop...].map { UInt32(clamping: $0 + delta) }
+        let window = Core.tokenize(units, from: restart, minEnd: NSMaxRange(range), stops: stops, spacing: Self.checkpointSpacing,
+                                   expectedTokens: 4096, expectedCheckpoints: 64)
+        let synced = window.end < units.count
+        let oldSync = synced ? window.end - delta : Int.max
+
+        let keepBefore = Self.firstTokenIndex(in: tokens, atOrAfter: restart)
+        let keepAfter = synced ? Self.firstTokenIndex(in: tokens, atOrAfter: oldSync) : tokens.count
+        var tail = Array(tokens[keepAfter...])
+        if delta != 0 { for i in tail.indices { tail[i].range.location += delta } }
+        tokens.replaceSubrange(keepBefore..<tokens.count, with: window.tokens + tail)
+
+        let markBefore = Self.firstIndex(in: checkpoints, after: restart)
+        let markAfter = synced ? Self.firstIndex(in: checkpoints, atOrAfter: oldSync) : checkpoints.count
+        let markTail = checkpoints[markAfter...].map { $0 + delta }
+        checkpoints.replaceSubrange(markBefore..<checkpoints.count, with: window.checkpoints + markTail)
+
+        damage.insert(integersIn: restart..<max(restart, window.end))
+    }
+
+    private func rebuildTokens(_ text: NSString) {
+        units = Core.utf16(text)
+        let result = Core.tokenize(units, from: 0, minEnd: 0, stops: [], spacing: Self.checkpointSpacing,
+                                   expectedTokens: units.count / 6, expectedCheckpoints: units.count / Self.checkpointSpacing + 16)
+        tokens = result.tokens
+        checkpoints = result.checkpoints
+        lineStarts = Self.computeLineStarts(units)
+        damage = IndexSet(integersIn: 0..<units.count)
+    }
+
+    /// Math region around a caret, scanning only from the nearest checkpoint before it.
+    func mathRegion(at offset: Int) -> (range: NSRange, display: Bool)? {
+        let start = checkpoints.last(where: { $0 < offset }) ?? 0
+        return Core.mathRegion(units, from: start, at: offset)
     }
 
     private func apply(layoutManager: NSLayoutManager, in range: NSRange) {
-        guard range.length > 0 else { return }
+        guard range.length > 0, NSMaxRange(range) <= layoutManager.textStorage?.length ?? 0 else { return }
         layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
         layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
-        // Binary search for the first token intersecting the range.
-        var lo = 0, hi = tokens.count
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if NSMaxRange(tokens[mid].range) <= range.location { lo = mid + 1 } else { hi = mid }
-        }
-        var i = lo
         let end = NSMaxRange(range)
+        var i = Self.firstTokenIndex(in: tokens, endingAfter: range.location)
         while i < tokens.count, tokens[i].range.location < end {
             let t = tokens[i]
+            let span = NSIntersectionRange(t.range, range)
             if t.kind == .todo,
                let tag = CommentTag.detect(units: units, start: t.range.location, end: NSMaxRange(t.range)) {
-                layoutManager.addTemporaryAttribute(.foregroundColor, value: tag.foreground, forCharacterRange: t.range)
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: tag.foreground, forCharacterRange: span)
                 if let background = tag.background {
-                    layoutManager.addTemporaryAttribute(.backgroundColor, value: background, forCharacterRange: t.range)
+                    layoutManager.addTemporaryAttribute(.backgroundColor, value: background, forCharacterRange: span)
                 }
             } else if let color = Self.color(for: t.kind) {
-                layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: t.range)
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: span)
             }
             i += 1
         }
+    }
+
+    /// First index whose value is > `value` (sorted array).
+    private static func firstIndex(in sorted: [Int], after value: Int) -> Int {
+        var lo = 0, hi = sorted.count
+        while lo < hi { let mid = (lo + hi) / 2; if sorted[mid] <= value { lo = mid + 1 } else { hi = mid } }
+        return lo
+    }
+
+    /// First index whose value is >= `value` (sorted array).
+    private static func firstIndex(in sorted: [Int], atOrAfter value: Int) -> Int {
+        var lo = 0, hi = sorted.count
+        while lo < hi { let mid = (lo + hi) / 2; if sorted[mid] < value { lo = mid + 1 } else { hi = mid } }
+        return lo
+    }
+
+    private static func firstTokenIndex(in tokens: [Core.Token], atOrAfter location: Int) -> Int {
+        var lo = 0, hi = tokens.count
+        while lo < hi { let mid = (lo + hi) / 2; if tokens[mid].range.location < location { lo = mid + 1 } else { hi = mid } }
+        return lo
+    }
+
+    private static func firstTokenIndex(in tokens: [Core.Token], endingAfter location: Int) -> Int {
+        var lo = 0, hi = tokens.count
+        while lo < hi { let mid = (lo + hi) / 2; if NSMaxRange(tokens[mid].range) <= location { lo = mid + 1 } else { hi = mid } }
+        return lo
     }
 
     func token(at offset: Int) -> Core.Token? {

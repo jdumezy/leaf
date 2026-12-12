@@ -45,6 +45,49 @@ enum Core {
         }
     }
 
+    /// Tokens from `start` (0 or a checkpoint), checkpoints at least `spacing` apart, and where the
+    /// scan stopped: the first checkpoint at or after `minEnd` found in `stops`, or the text length.
+    /// See leaf_tokenize_from.
+    static func tokenize(_ units: [UInt16], from start: Int, minEnd: Int, stops: [UInt32], spacing: Int,
+                         expectedTokens: Int, expectedCheckpoints: Int) -> (tokens: [Token], checkpoints: [Int], end: Int) {
+        var cap = max(64, expectedTokens)
+        var markCap = max(16, expectedCheckpoints)
+        while true {
+            var out = [LeafToken](repeating: LeafToken(), count: cap)
+            var marks = [UInt32](repeating: 0, count: markCap)
+            var result = LeafTokenizeResult()
+            units.withUnsafeBufferPointer { text in
+                stops.withUnsafeBufferPointer { stop in
+                    out.withUnsafeMutableBufferPointer { o in
+                        marks.withUnsafeMutableBufferPointer { m in
+                            leaf_tokenize_from(text.baseAddress, text.count, start, minEnd, stop.baseAddress, stop.count,
+                                               spacing, o.baseAddress, cap, m.baseAddress, markCap, &result)
+                        }
+                    }
+                }
+            }
+            if result.tokens <= cap, result.checkpoints <= markCap {
+                let tokens = out.prefix(result.tokens).map {
+                    Token(range: NSRange(location: Int($0.start), length: Int($0.len)), kind: TokenKind(rawValue: $0.kind) ?? .text)
+                }
+                return (tokens, marks.prefix(result.checkpoints).map(Int.init), result.end)
+            }
+            cap = max(cap, result.tokens)
+            markCap = max(markCap, result.checkpoints)
+        }
+    }
+
+    /// Math region around a caret, scanning from `start`: 0 or a checkpoint strictly before `offset`.
+    static func mathRegion(_ units: [UInt16], from start: Int, at offset: Int) -> (range: NSRange, display: Bool)? {
+        var contentStart: UInt32 = 0, length: UInt32 = 0
+        var display: Int32 = 0
+        let found = units.withUnsafeBufferPointer {
+            leaf_math_region_from($0.baseAddress, $0.count, start, offset, &contentStart, &length, &display)
+        }
+        guard found != 0 else { return nil }
+        return (NSRange(location: Int(contentStart), length: Int(length)), display != 0)
+    }
+
     /// Math content range around a caret offset, and whether it is display math.
     static func mathRegion(_ units: [UInt16], at offset: Int) -> (range: NSRange, display: Bool)? {
         var start: UInt32 = 0, length: UInt32 = 0
