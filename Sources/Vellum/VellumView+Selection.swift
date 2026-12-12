@@ -128,6 +128,7 @@ extension VellumView {
     }
 
     func drawSelection() {
+        drawFind()
         let ranges = Dictionary(selectionRanges().map { ($0.0, $0.1) }, uniquingKeysWith: { a, _ in a })
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -205,6 +206,11 @@ extension VellumView {
 extension VellumView: NSMenuItemValidation {
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(copy(_:)) { return hasSelection }
+        if item.action == #selector(performTextFinderAction(_:)) {
+            let action = NSTextFinder.Action(rawValue: item.tag)
+            return action == .showFindInterface || action == .nextMatch || action == .previousMatch
+                || action == .setSearchString
+        }
         return true
     }
 }

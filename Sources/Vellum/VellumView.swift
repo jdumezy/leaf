@@ -42,6 +42,10 @@ public final class VellumView: NSView {
     /// The pages on screen changed: the first and last (1-based pages of the PDF), nil when none.
     /// The live engine typesets those first.
     public var onVisiblePages: ((ClosedRange<Int>?) -> Void)?
+    /// The Find menu reached the PDF (⌘F, ⌘G, ⇧⌘G): the NSTextFinder action tag.
+    public var onFindRequest: ((NSTextFinder.Action) -> Void)?
+    var findResults: [FindResult] = []
+    var findCurrent: Int?
 
     public private(set) var document: VellumDocument?
     public private(set) var pages: [DisplayPage] = []

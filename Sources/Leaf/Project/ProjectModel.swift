@@ -41,6 +41,12 @@ final class ProjectModel {
     var pdfFitRequest = 0
     /// Bumped by the Zoom In / Zoom Out menu items (+1 / −1 per press).
     var pdfZoomRequest = (id: 0, step: 0)
+    /// Find in the PDF (⌘F when the PDF has the focus).
+    var pdfFindShown = false
+    var pdfFindQuery = ""
+    var pdfFindStep = (id: 0, backwards: false)
+    var pdfFindStatus: (current: Int?, total: Int) = (nil, 0)
+    var pdfFindFocus = 0
     /// What is selected in the PDF (for adding a comment), in original-PDF terms.
     var pdfSelection: PDFTextAnchor?
 
@@ -82,6 +88,8 @@ final class ProjectModel {
     var caretLine = 0
     var caretColumn = 0
     var vimMode = ""
+    /// Which Vim search match the cursor is on ("3/12"), or the match count while typing a search.
+    var vimSearchStatus = ""
     var caretDiagnostic: String?
     /// While the citation list is open the text is mid-edit: live recompiles wait.
     var isCompletingCitation = false

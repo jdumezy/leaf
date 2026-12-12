@@ -93,7 +93,33 @@ struct PDFPane: View {
                     if selectionRect != rect { selectionRect = rect }
                 }, onVisiblePages: { range in
                     model.live.setVisible(range.map { Array($0) })
+                }, findQuery: model.pdfFindShown ? model.pdfFindQuery : nil, findStep: model.pdfFindStep,
+                   pdfOnly: model.layout == .pdf, onFindStatus: { current, total in
+                    model.pdfFindStatus = (current, total)
+                }, onFindRequest: { action in
+                    switch action {
+                    case .nextMatch, .previousMatch:
+                        if model.pdfFindShown, model.pdfFindStatus.total > 0 {
+                            model.pdfFindStep = (model.pdfFindStep.id + 1, action == .previousMatch)
+                        } else {
+                            model.pdfFindShown = true
+                            model.pdfFindFocus += 1
+                        }
+                    case .setSearchString:
+                        if let text = model.pdfSelection?.text, !text.isEmpty { model.pdfFindQuery = text }
+                        model.pdfFindShown = true
+                    default:
+                        model.pdfFindShown = true
+                        model.pdfFindFocus += 1
+                    }
                 })
+                .overlay(alignment: .topTrailing) {
+                    if model.pdfFindShown {
+                        PDFFindBar(model: model)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .animation(.smooth(duration: 0.18), value: model.pdfFindShown)
                 .overlay(alignment: .bottomLeading) {
                     if case .fallback(let reason) = model.live.state, model.settings.liveCompile {
                         Label("Live preview off", systemImage: "bolt.slash")
@@ -151,6 +177,13 @@ private struct VellumPane: NSViewRepresentable {
     var onSelectionRect: (CGRect?) -> Void = { _ in }
     /// The pages on screen (1-based, first…last) for the live engine.
     var onVisiblePages: (ClosedRange<Int>?) -> Void = { _ in }
+    /// The text to find (nil: the find bar is closed), and next/previous requests.
+    var findQuery: String? = nil
+    var findStep = (id: 0, backwards: false)
+    /// The PDF is the only pane: it takes the keyboard focus.
+    var pdfOnly = false
+    var onFindStatus: (Int?, Int) -> Void = { _, _ in }
+    var onFindRequest: (NSTextFinder.Action) -> Void = { _ in }
 
     func makeNSView(context: Context) -> VellumView {
         let view = VellumView(frame: .zero)
@@ -168,26 +201,27 @@ private struct VellumPane: NSViewRepresentable {
         view.onSelection = { s in onSelect(s.map { PDFTextAnchor(page: $0.page + 1, x: $0.x, y: $0.y, text: $0.text) }) }
         view.onSelectionRect = onSelectionRect
         view.onVisiblePages = onVisiblePages
+        view.onFindRequest = onFindRequest
         view.dark = dark
         view.setReadingMode(reading)
         let c = context.coordinator
         if c.generation != generation || c.url != url {
             c.generation = generation
             c.url = url
-            view.load(url: url, keepPosition: true)
+            view.load(url: url, keepPosition: true) { [weak view] in refind(view, c) }
         }
         if let livePage, c.liveSerial != livePage.serial {
             c.liveSerial = livePage.serial
             switch livePage.content {
             case .pdf(let data, let pdfPage):
-                view.apply(page: livePage.page, data: data, pdfPage: pdfPage)
+                view.apply(page: livePage.page, data: data, pdfPage: pdfPage) { [weak view] _ in refind(view, c) }
             case .displayList(let data, let fonts):
                 if let fonts, fonts != c.fontTable {
                     c.fontTable = fonts
                     view.setFontTable(url: fonts)
                 }
                 // Refused (unreadable list, or nothing to redraw): the complete PDF follows.
-                view.apply(page: livePage.page, displayList: data)
+                view.apply(page: livePage.page, displayList: data) { [weak view] _ in refind(view, c) }
             }
         }
         if c.zoomRequest != zoomRequest.id {
@@ -198,10 +232,40 @@ private struct VellumPane: NSViewRepresentable {
             c.fitRequest = fitRequest
             view.fitToWidth()
         }
+        if c.findQuery != findQuery {
+            c.findQuery = findQuery
+            let report = onFindStatus
+            if let query = findQuery, !query.isEmpty {
+                let (results, current) = view.find(query)
+                DispatchQueue.main.async { report(current, results.count) }
+            } else {
+                view.clearFind()
+                DispatchQueue.main.async { report(nil, 0) }
+            }
+            if findQuery == nil, c.findWasOpen { DispatchQueue.main.async { view.focus() } }
+            c.findWasOpen = findQuery != nil
+        }
+        if c.findStep != findStep.id {
+            c.findStep = findStep.id
+            let current = view.findNext(backwards: findStep.backwards)
+            let report = onFindStatus, total = c.findQuery == nil ? 0 : view.findCount
+            DispatchQueue.main.async { report(current, total) }
+        }
+        if c.pdfOnly != pdfOnly {
+            c.pdfOnly = pdfOnly
+            if pdfOnly { DispatchQueue.main.async { view.focus() } }
+        }
         if let syncTarget, c.syncID != syncTarget.id {
             c.syncID = syncTarget.id
             view.reveal(page: syncTarget.page, rectFromTop: syncTarget.rect)
         }
+    }
+
+    /// The pages changed under an open search: the same search, without moving the view.
+    private func refind(_ view: VellumView?, _ c: Coordinator) {
+        guard let view, let query = c.findQuery, !query.isEmpty else { return }
+        let (results, current) = view.find(query, reveal: false)
+        onFindStatus(current, results.count)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -214,6 +278,10 @@ private struct VellumPane: NSViewRepresentable {
         var zoomRequest = 0
         var liveSerial = -1
         var fontTable: URL?
+        var findQuery: String?
+        var findStep = 0
+        var findWasOpen = false
+        var pdfOnly = false
     }
 }
 
@@ -272,5 +340,57 @@ private struct CommentButton: View {
         guard let anchor, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         editing = false
         model.addComment(note, at: anchor)
+    }
+}
+
+/// Find in the PDF: Return for the next match, ⇧Return for the previous one, Esc to close.
+private struct PDFFindBar: View {
+    @Bindable var model: ProjectModel
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Find in PDF", text: $model.pdfFindQuery)
+                .textFieldStyle(.plain)
+                .frame(width: 190)
+                .focused($focused)
+                .onSubmit { step(backwards: NSEvent.modifierFlags.contains(.shift)) }
+                .onKeyPress(.escape) { close(); return .handled }
+            Text(status)
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 44, alignment: .trailing)
+            Button { step(backwards: true) } label: { Image(systemName: "chevron.up") }
+                .help("Previous match (⇧⌘G)")
+            Button { step(backwards: false) } label: { Image(systemName: "chevron.down") }
+                .help("Next match (⌘G)")
+            Button { close() } label: { Image(systemName: "xmark") }
+                .help("Close (Esc)")
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .glassEffect()
+        .padding(12)
+        .onAppear { focused = true }
+        .onChange(of: model.pdfFindFocus) { focused = true }
+    }
+
+    private var status: String {
+        guard !model.pdfFindQuery.trimmingCharacters(in: .whitespaces).isEmpty else { return "" }
+        let (current, total) = model.pdfFindStatus
+        guard total > 0 else { return "None" }
+        return "\((current ?? 0) + 1)/\(total)"
+    }
+
+    private func step(backwards: Bool) {
+        guard model.pdfFindStatus.total > 0 else { return }
+        model.pdfFindStep = (model.pdfFindStep.id + 1, backwards)
+    }
+
+    private func close() {
+        model.pdfFindShown = false
     }
 }

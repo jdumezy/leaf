@@ -33,6 +33,7 @@ struct EditorView: NSViewRepresentable {
         coordinator.vimBuffer = vimBuffer
         let engine = VimEngine(buffer: vimBuffer)
         engine.onModeChange = { [weak coordinator] mode in coordinator?.vimModeChanged(mode) }
+        engine.onSearchChange = { [weak coordinator] in coordinator?.vimSearchChanged() }
         textView.vim = engine
         textView.vimEnabled = vimEnabled
         coordinator.attach(buffer)
@@ -496,6 +497,14 @@ struct EditorView: NSViewRepresentable {
                 model.vimMode = typed.isEmpty ? ":" + text : typed
             }
             textView.needsDisplay = true
+        }
+
+        /// Match highlights and the "3/12" count in the status bar.
+        func vimSearchChanged() {
+            guard let textView else { return }
+            let status = textView.vimEnabled ? (textView.vim?.searchStatus ?? "") : ""
+            if model.vimSearchStatus != status { model.vimSearchStatus = status }
+            textView.setNeedsDisplay(textView.visibleRect)
         }
 
         /// Inserts `text` as its own line above `line`, indented like it, as one undoable edit.

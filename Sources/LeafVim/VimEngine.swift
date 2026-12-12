@@ -22,6 +22,21 @@ public final class VimEngine {
         }
     }
 
+    /// The search to highlight in the text (Vim's 'hlsearch' and 'incsearch'): set while typing
+    /// after / or ?, kept after a search, n and N until Esc in normal mode or :noh. Literal, case-sensitive.
+    public private(set) var highlightPattern: String?
+    /// Which match the cursor is on after a search, n or N, as "3/12"; nil otherwise.
+    public private(set) var searchStatus: String?
+    /// Called when highlightPattern or searchStatus changes.
+    public var onSearchChange: (() -> Void)?
+
+    func setSearchDisplay(pattern: String?, status: String?) {
+        guard pattern != highlightPattern || status != searchStatus else { return }
+        highlightPattern = pattern
+        searchStatus = status
+        onSearchChange?()
+    }
+
     public var pendingKeys: String {
         if let lineInput { return String(lineInput.prefix) + lineInput.text }
         return pending
@@ -77,6 +92,22 @@ public final class VimEngine {
 
     func select(_ range: Range<Int>) {
         buffer.selectedRange = text.range(range)
+    }
+
+    /// Keys that act on a selection made outside Vim (with the mouse): they get it as a visual selection.
+    static let selectionKeys = Set("dxXcsSyYDCpPrJ<>")
+
+    /// A selection made with the mouse in normal mode (more than the block cursor) becomes a
+    /// visual selection, so d, c, y and the like act on exactly the selected text.
+    func adoptHostSelection() {
+        let selected = buffer.selectedRange
+        guard selected.length > 0, mode == .normal else { return }
+        let document = text
+        let start = document.position(selected.location)
+        let end = document.position(NSMaxRange(selected))
+        guard end > document.nextCharacter(after: start) else { return }
+        visual = VisualSelection(anchor: start, head: end - 1)
+        setMode(.visual)
     }
 
     func placeNormal(_ position: Int) {
@@ -176,6 +207,13 @@ public final class VimEngine {
             return mode == .replace && handleReplace(key)
         }
         if lineInput != nil { return handleLineInput(key, escape: escape) }
+        if escape, visual == nil, prefix == nil, operation == nil { setSearchDisplay(pattern: nil, status: nil) }
+        if searchStatus != nil { setSearchDisplay(pattern: highlightPattern, status: nil) }
+        if !escape, !key.control, visual == nil, prefix == nil, operation == nil,
+           let character = key.characters.first, key.characters.count == 1,
+           Self.selectionKeys.contains(character) {
+            adoptHostSelection()
+        }
         if escape {
             if let visual { exitVisual(at: visual.head) }
             else { placeNormal(cursor) }
@@ -445,6 +483,9 @@ public final class VimEngine {
             let start = visual?.head ?? text.normalPosition(cursor)
             let result = resolveMotion(motion, from: start, count: times, forOperator: nil)
             if let result { move(to: result.position) }
+            if case .search = motion, let lastSearch {
+                showSearchStatus(lastSearch.pattern, at: result?.position ?? start)
+            }
         }
     }
 }

@@ -26,6 +26,7 @@ extension VimEngine {
         if escape || key.control && key.characters.lowercased() == "c" {
             lineInput = nil
             setMode(input.previousMode)
+            if input.prefix != ":" { setSearchDisplay(pattern: nil, status: nil) }
         } else if key.isReturn {
             lineInput = nil
             setMode(input.previousMode)
@@ -44,6 +45,7 @@ extension VimEngine {
                         desiredColumn = nil
                         move(to: match)
                     }
+                    showSearchStatus(pattern, at: text.normalPosition(cursor))
                 }
             }
         } else if key.isBackspace {
@@ -60,17 +62,24 @@ extension VimEngine {
             lineInput = input
             setMode(.commandLine(input.text))
         }
+        if let input = lineInput, input.prefix != ":" {
+            // Highlight as you type, with the match count.
+            let total = input.text.isEmpty ? 0 : matchPositions(input.text).count
+            setSearchDisplay(pattern: input.text.isEmpty ? nil : input.text,
+                             status: input.text.isEmpty ? nil : total == 0 ? "no match" : "\(total) matches")
+        }
         return true
     }
 
-    func search(_ query: Search, from position: Int, count: Int, reversed: Bool) -> Int? {
-        guard !query.pattern.isEmpty else { return nil }
+    /// Start positions of every literal match of `pattern`.
+    func matchPositions(_ pattern: String) -> [Int] {
+        guard !pattern.isEmpty else { return [] }
         let document = text
         let source = document.source as NSString
         var matches: [Int] = []
         var offset = 0
         while offset < source.length {
-            let match = source.range(of: query.pattern, options: .literal,
+            let match = source.range(of: pattern, options: .literal,
                                      range: NSRange(location: offset, length: source.length - offset))
             guard match.location != NSNotFound else { break }
             let start = document.position(match.location)
@@ -79,6 +88,19 @@ extension VimEngine {
             let next = document.nextCharacter(after: start)
             offset = document.range(next..<next).location
         }
+        return matches
+    }
+
+    /// Highlights `pattern` and shows which match is at `position` ("3/12").
+    func showSearchStatus(_ pattern: String, at position: Int) {
+        let matches = matchPositions(pattern)
+        guard !matches.isEmpty else { setSearchDisplay(pattern: pattern, status: "no match"); return }
+        let index = matches.firstIndex(of: position) ?? (matches.lastIndex { $0 <= position } ?? 0)
+        setSearchDisplay(pattern: pattern, status: "\(index + 1)/\(matches.count)")
+    }
+
+    func search(_ query: Search, from position: Int, count: Int, reversed: Bool) -> Int? {
+        let matches = matchPositions(query.pattern)
         guard !matches.isEmpty else { return nil }
         if query.forward != reversed {
             let first = matches.firstIndex { $0 > position } ?? 0
@@ -91,6 +113,7 @@ extension VimEngine {
     private func runEx(_ input: String) {
         let command = input.trimmingCharacters(in: .whitespaces)
         switch command {
+        case "noh", "nohl", "nohlsearch": setSearchDisplay(pattern: nil, status: nil)
         case "w": buffer.perform(command: .save)
         case "wq", "x": buffer.perform(command: .saveAndClose)
         case "q": buffer.perform(command: .close)

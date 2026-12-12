@@ -121,6 +121,26 @@ final class ViewTests: XCTestCase {
         XCTAssertFalse(blank)
     }
 
+    /// ⌘F in the PDF: case and ligatures ignored, phrases across spaces, cycling with next/previous.
+    func testFindInPDF() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        let (results, current) = view.find("EFFICIENT")
+        // "Efficient drawing" and "efficient" (an ffi ligature) in paragraph B, at least.
+        XCTAssertGreaterThanOrEqual(results.count, 2)
+        XCTAssertEqual(current, 0)
+        let first = results[0]
+        XCTAssertEqual(view.pages[first.page].source.text.string(first.range).lowercased(), "efficient")
+        XCTAssertEqual(view.find("same   document many").results.count, view.find("same document many").results.count)
+        XCTAssertGreaterThanOrEqual(view.find("same document many").results.count, 1)
+        _ = view.find("efficient")
+        XCTAssertEqual(view.findNext(), 1)
+        XCTAssertEqual(view.findNext(backwards: true), 0)
+        XCTAssertEqual(view.findNext(backwards: true), results.count - 1)
+        XCTAssertTrue(view.find("zzzz-not-in-the-text").results.isEmpty)
+        view.clearFind()
+        XCTAssertNil(view.findNext())
+    }
+
     func testSourceClickAndSelection() throws {
         let (view, _) = try loaded(Fixtures.article)
         let text = view.pages[0].source.text

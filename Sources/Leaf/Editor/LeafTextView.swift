@@ -152,6 +152,7 @@ final class LeafTextView: NSTextView {
     /// Tinted background for lines with compile errors.
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
+        drawSearchMatches(in: rect)
         guard !lineMarkers.isEmpty, let layoutManager, let container = textContainer else { return }
         let origin = textContainerOrigin
         for (line, severity) in lineMarkers where severity == .error {
@@ -168,6 +169,39 @@ final class LeafTextView: NSTextView {
             guard lineRect.intersects(rect) else { continue }
             NSColor.systemRed.withAlphaComponent(0.09).setFill()
             lineRect.fill()
+        }
+    }
+
+    /// Vim search matches on screen (only the visible text is scanned); the one at the cursor stronger.
+    private func drawSearchMatches(in rect: NSRect) {
+        guard vimEnabled, let pattern = vim?.highlightPattern, !pattern.isEmpty,
+              let layoutManager, let container = textContainer else { return }
+        let origin = textContainerOrigin
+        let area = visibleRect.intersection(rect).offsetBy(dx: -origin.x, dy: -origin.y)
+        guard !area.isEmpty else { return }
+        let glyphs = layoutManager.glyphRange(forBoundingRect: area, in: container)
+        var chars = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let text = string as NSString
+        let reach = (pattern as NSString).length
+        chars.location = max(0, chars.location - reach)
+        chars.length = min(text.length, NSMaxRange(chars) + reach) - chars.location
+        let cursor = selectedRange().location
+        let other = NSColor.systemYellow.withAlphaComponent(0.32)
+        let current = NSColor.systemOrange.withAlphaComponent(0.55)
+        var search = chars
+        while search.length > 0 {
+            let match = text.range(of: pattern, options: .literal, range: search)
+            guard match.location != NSNotFound, match.length > 0 else { break }
+            let matchGlyphs = layoutManager.glyphRange(forCharacterRange: match, actualCharacterRange: nil)
+            (match.location == cursor ? current : other).setFill()
+            layoutManager.enumerateEnclosingRects(forGlyphRange: matchGlyphs,
+                                                  withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                                                  in: container) { box, _ in
+                let r = box.offsetBy(dx: origin.x, dy: origin.y)
+                if r.intersects(rect) { NSBezierPath(roundedRect: r.insetBy(dx: -1, dy: 0), xRadius: 2, yRadius: 2).fill() }
+            }
+            let next = NSMaxRange(match)
+            search = NSRange(location: next, length: NSMaxRange(chars) - next)
         }
     }
 

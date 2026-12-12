@@ -49,15 +49,20 @@ private struct StatusBar: View {
     let model: ProjectModel
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             if !model.vimMode.isEmpty {
                 Text(model.vimMode)
-                    .font(.caption.monospaced().weight(.semibold))
+                    .font(.callout.monospaced().weight(.semibold))
                     .foregroundStyle(model.vimMode == "INSERT" ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+            }
+            if !model.vimSearchStatus.isEmpty {
+                Text(model.vimSearchStatus)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
             if let message = model.caretDiagnostic {
                 Label(message, systemImage: "exclamationmark.circle")
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -67,18 +72,18 @@ private struct StatusBar: View {
             } label: {
                 Label(model.syncTitle, systemImage: "arrow.forward.to.line")
                     .labelStyle(.titleAndIcon)
-                    .font(.caption)
+                    .font(.callout)
             }
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .help(model.syncTitle + " (⇧⌘J)")
             .disabled(!model.isMarkdown && model.compiler.pdfURL == nil)
             Text("Ln \(model.caretLine + 1), Col \(model.caretColumn + 1)")
-                .font(.caption.monospacedDigit())
+                .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 12)
-        .frame(height: 24)
+        .padding(.horizontal, 14)
+        .frame(height: 30)
         .background(.bar)
     }
 }

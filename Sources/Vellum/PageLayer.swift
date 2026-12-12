@@ -17,6 +17,8 @@ final class PageLayer: StillLayer {
     private var tiles: [RenderKey: CALayer] = [:]
     private let overlay = StillLayer()
     private let selection = StillShapeLayer()
+    private let findMatches = StillShapeLayer()
+    private let findCurrent = StillShapeLayer()
     private var highlight: CALayer?
 
     var tileKeys: Set<RenderKey> { Set(tiles.keys) }
@@ -41,6 +43,10 @@ final class PageLayer: StillLayer {
         overlay.zPosition = 10
         addSublayer(overlay)
         selection.fillColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.55).cgColor
+        findMatches.fillColor = NSColor.systemYellow.withAlphaComponent(0.35).cgColor
+        findCurrent.fillColor = NSColor.systemOrange.withAlphaComponent(0.55).cgColor
+        overlay.addSublayer(findMatches)
+        overlay.addSublayer(findCurrent)
         overlay.addSublayer(selection)
     }
 
@@ -101,6 +107,17 @@ final class PageLayer: StillLayer {
         let path = CGMutablePath()
         for r in rects { path.addRect(r) }
         selection.path = path
+    }
+
+    /// Find matches on this page: all of them, and the current one stronger.
+    func setFind(_ rects: [CGRect], current: [CGRect]) {
+        for (layer, list) in [(findMatches, rects), (findCurrent, current)] {
+            guard !(list.isEmpty && layer.path == nil) else { continue }
+            if list.isEmpty { layer.path = nil; continue }
+            let path = CGMutablePath()
+            for r in list { path.addRect(r.insetBy(dx: -1, dy: -1)) }
+            layer.path = path
+        }
     }
 
     func flashHighlight(_ rect: CGRect) {

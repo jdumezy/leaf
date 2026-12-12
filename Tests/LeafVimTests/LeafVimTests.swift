@@ -38,6 +38,60 @@ final class LeafVimTests: XCTestCase {
         XCTAssertEqual(editor.buffer.text, "xone two")
     }
 
+    /// Text selected with the mouse in normal mode: d, y and c act on exactly that text.
+    func testMouseSelectionActsLikeVisualSelection() {
+        let editor = Editor("alpha beta gamma")
+        editor.buffer.selectedRange = NSRange(location: 6, length: 5)   // "beta "
+        editor.press("d")
+        XCTAssertEqual(editor.buffer.text, "alpha gamma")
+        XCTAssertEqual(editor.engine.mode, .normal)
+
+        editor.buffer.selectedRange = NSRange(location: 0, length: 5)   // "alpha"
+        editor.press("c")
+        XCTAssertEqual(editor.engine.mode, .insert)
+        editor.type("omega")
+        editor.key(.escape)
+        XCTAssertEqual(editor.buffer.text, "omega gamma")
+
+        // The block cursor alone (one character) is not a selection: d waits for a motion.
+        editor.buffer.selectedRange = NSRange(location: 0, length: 1)
+        editor.press("dw")
+        XCTAssertEqual(editor.buffer.text, "gamma")
+    }
+
+    /// / and ? highlight while typing, then n and N report which match the cursor is on.
+    func testSearchHighlightAndMatchCount() {
+        let editor = Editor("one x two x three x")
+        var changes = 0
+        editor.engine.onSearchChange = { changes += 1 }
+        editor.press("/x")
+        XCTAssertEqual(editor.engine.highlightPattern, "x")
+        XCTAssertEqual(editor.engine.searchStatus, "3 matches")
+        editor.key(.return)
+        XCTAssertEqual(editor.position, 4)
+        XCTAssertEqual(editor.engine.searchStatus, "1/3")
+        editor.press("n")
+        XCTAssertEqual(editor.engine.searchStatus, "2/3")
+        editor.press("N")
+        XCTAssertEqual(editor.engine.searchStatus, "1/3")
+        editor.press("l")
+        XCTAssertNil(editor.engine.searchStatus)
+        XCTAssertEqual(editor.engine.highlightPattern, "x")
+        editor.key(.escape)
+        XCTAssertNil(editor.engine.highlightPattern)
+        XCTAssertGreaterThan(changes, 0)
+
+        editor.press("/zz")
+        XCTAssertEqual(editor.engine.searchStatus, "no match")
+        editor.key(.escape)
+        XCTAssertNil(editor.engine.highlightPattern)
+
+        editor.press("/x")
+        editor.key(.return)
+        editor.command(":noh")
+        XCTAssertNil(editor.engine.highlightPattern)
+    }
+
     func testArrowHomeAndEndKeysMoveInNormalMode() {
         let (left, down, up, right, home, end) = ("\u{F702}", "\u{F701}", "\u{F700}", "\u{F703}", "\u{F729}", "\u{F72B}")
         let editor = Editor("abc\ndef")
