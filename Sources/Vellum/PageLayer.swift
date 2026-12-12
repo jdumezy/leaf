@@ -16,6 +16,8 @@ final class PageLayer: StillLayer {
     private(set) var shown: RenderKey?
     private var tiles: [RenderKey: CALayer] = [:]
     private let overlay = StillLayer()
+    private let diffInk = StillShapeLayer()
+    private let diffRule = StillShapeLayer()
     private let selection = StillShapeLayer()
     private let findMatches = StillShapeLayer()
     private let findCurrent = StillShapeLayer()
@@ -45,6 +47,9 @@ final class PageLayer: StillLayer {
         selection.fillColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.55).cgColor
         findMatches.fillColor = NSColor.systemYellow.withAlphaComponent(0.35).cgColor
         findCurrent.fillColor = NSColor.systemOrange.withAlphaComponent(0.55).cgColor
+        diffRule.fillColor = nil
+        overlay.addSublayer(diffInk)
+        overlay.addSublayer(diffRule)
         overlay.addSublayer(findMatches)
         overlay.addSublayer(findCurrent)
         overlay.addSublayer(selection)
@@ -69,6 +74,8 @@ final class PageLayer: StillLayer {
         self.frame = frame
         shadowPath = CGPath(rect: CGRect(origin: .zero, size: frame.size), transform: nil)
         overlay.frame = bounds
+        diffInk.frame = bounds
+        diffRule.frame = bounds
         selection.frame = bounds
         layoutTiles()
     }
@@ -107,6 +114,35 @@ final class PageLayer: StillLayer {
         let path = CGMutablePath()
         for r in rects { path.addRect(r) }
         selection.path = path
+    }
+
+    /// Lighten dark ink on paper or darken light ink on a dark page. This preserves
+    /// antialiased glyph edges, without asking the PDF or display list to render again.
+    func setDiff(_ rects: [CGRect], removed: Bool, backing: CGFloat) {
+        guard !rects.isEmpty else {
+            diffInk.path = nil
+            diffRule.path = nil
+            return
+        }
+        let color = DiffStyle.color(removed: removed, dark: dark).cgColor
+        diffInk.fillColor = color
+        diffInk.compositingFilter = dark ? "darkenBlendMode" : "lightenBlendMode"
+        diffInk.contentsScale = backing
+        diffRule.contentsScale = backing
+        diffRule.lineWidth = removed ? 1 : 0.85
+        diffRule.strokeColor = color
+        let ink = CGMutablePath(), rules = CGMutablePath()
+        for rect in rects {
+            ink.addRect(rect)
+            let y = (rect.maxY * backing).rounded() / backing + 0.75
+            if removed { DiffStyle.wave(rules, x: rect.minX, y: y, width: rect.width) }
+            else {
+                rules.move(to: CGPoint(x: rect.minX, y: y))
+                rules.addLine(to: CGPoint(x: rect.maxX, y: y))
+            }
+        }
+        diffInk.path = ink
+        diffRule.path = rules
     }
 
     /// Find matches on this page: all of them, and the current one stronger.

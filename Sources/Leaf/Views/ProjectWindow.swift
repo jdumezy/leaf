@@ -42,7 +42,11 @@ final class ProjectRegistry {
         windows[key] = nil
         models[key]?.saveAll()
         models[key]?.compiler.stop()
+        models[key]?.idleCompileWork?.cancel()
         models[key]?.stopLivePreview()
+        models[key]?.comparison.close()
+        models[key]?.compiler.activityChanged = nil
+        models[key]?.live.activityChanged = nil
         models[key] = nil
     }
 
@@ -72,6 +76,7 @@ struct ProjectWindow: View {
                     keyObserver = NotificationCenter.default.addObserver(
                         forName: NSWindow.didBecomeKeyNotification, object: found, queue: .main) { _ in
                         model.startLivePreview()
+                        model.comparison.refresh()
                     }
                     // Closing the last project brings the project library back, like Xcode.
                     closeObserver = NotificationCenter.default.addObserver(
@@ -206,6 +211,12 @@ private struct ProjectToolbar: ToolbarContent {
             if !model.isMarkdown {
                 let dark = model.pdfDarkPages ?? (colorScheme == .dark)
                 let reading = model.pdfReadingMode
+                Button { model.comparison.toggle() } label: {
+                    Label("Compare with last commit", systemImage: model.comparison.enabled
+                          ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                }
+                .help("Compare with last commit")
+                .accessibilityValue(model.comparison.enabled ? "On" : "Off")
                 Button { model.pdfReadingMode.toggle() } label: {
                     Label("Reading Mode", systemImage: reading ? "book.fill" : "book")
                 }
@@ -347,6 +358,9 @@ struct ProjectSettingsView: View {
                     Text(node.url.path.replacingOccurrences(of: model.root.path + "/", with: "")).tag(Optional(node.url))
                 }
             }
+            @Bindable var comparison = model.comparison
+            Toggle("Prebuild PDF comparisons", isOn: $comparison.prebuild)
+                .help("After the first comparison, build committed PDFs while Leaf is idle.")
             Toggle("Live preview (recompile while typing)", isOn: $model.settings.liveCompile)
         }
         .formStyle(.grouped)

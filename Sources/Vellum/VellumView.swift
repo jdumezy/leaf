@@ -46,6 +46,10 @@ public final class VellumView: NSView {
     public var onFindRequest: ((NSTextFinder.Action) -> Void)?
     var findResults: [FindResult] = []
     var findCurrent: Int?
+    let comparison = DiffState()
+    public var onDiff: ((PDFTextDiff, Int?) -> Void)?
+    public var onDiffTime: ((TimeInterval, TimeInterval) -> Void)?
+    public var onShowBaseline: (() -> Void)?
 
     public private(set) var document: VellumDocument?
     public private(set) var pages: [DisplayPage] = []
@@ -172,6 +176,14 @@ public final class VellumView: NSView {
 
     private func modelLoad(_ data: Data, keepPosition: Bool, completion: (() -> Void)?) {
         guard let doc = VellumDocument(data: data) else { return }
+        modelLoad(doc, keepPosition: keepPosition, completion: completion)
+    }
+
+    public func load(document: VellumDocument, completion: @escaping () -> Void) {
+        modelQueue.async { [weak self] in self?.modelLoad(document, keepPosition: false, completion: completion) }
+    }
+
+    private func modelLoad(_ doc: VellumDocument, keepPosition: Bool, completion: (() -> Void)?) {
         modelDocument = doc
         modelImages.removeAll()
         let display = displayPages(doc, reading: modelReading)
@@ -328,8 +340,10 @@ public final class VellumView: NSView {
         let selected = selectionRanges().map(\.0)
         let selectionKept = !selected.isEmpty && old.count == display.count
             && selected.allSatisfy { old[$0].key == display[$0].key }
+        let changed = document !== doc
         document = doc
         pages = display
+        if changed, comparison.baseline != nil { scheduleDiff() }
         if refit || !hadPages { fitsWidth = true }
         if !selectionKept { clearSelection(notify: true) }
 
@@ -391,6 +405,7 @@ public final class VellumView: NSView {
     }
 
     @objc private func scrolled() {
+        drawDiff()
         updateRenders()
         reportSelectionRect()
     }
@@ -400,6 +415,7 @@ public final class VellumView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for layer in pageLayers { layer.dark = dark }
+        drawDiff(force: true)
         CATransaction.commit()
         updateRenders()
     }
