@@ -4,16 +4,17 @@ final class DiffState {
     var label = "HEAD"
     var passages: [String: Removal] = [:]
     var buttons: [String: DiffMarker] = [:]
+    var members: [String: DiffMarker] = [:]
     var card: RemovalCard?
-    // A visible display list can precede the PDF containing its new cut.
-    var pending: String?
-    let connector = StillShapeLayer()
+    let ticks = StillShapeLayer()
+    var layouts: [Int: (source: SourcePage, crop: CGRect, layout: RemovalLayout)] = [:]
 }
 
 extension VellumView {
     public func setRemovals(_ passages: [String: Removal], label: String) {
         guard passages != comparison.passages || label != comparison.label else { return }
         if comparison.label != label { dismissRemoval() }
+        if passages.keys != comparison.passages.keys { comparison.layouts.removeAll() }
         comparison.label = label
         comparison.passages = passages
         drawDiff()
@@ -22,175 +23,180 @@ extension VellumView {
     /// Prefer the live coordinates to those in the last complete PDF.
     @discardableResult
     public func revealChange(_ name: String) -> Bool {
-        dismissRemoval()
         guard let doc = document,
               let i = doc.pages.firstIndex(where: { $0.anchors[name] != nil }),
-              let point = doc.pages[i].anchors[name] else { return false }
+              let point = doc.pages[i].anchors[name] else { dismissRemoval(); return false }
         let box = doc.pages[i].mediaBox
         reveal(page: i + 1, rectFromTop: CGRect(x: point.x - box.minX, y: box.maxY - point.y, width: 40, height: 12))
         drawDiff()
+        if let marker = comparison.members[name], marker.isHidden {
+            let visible = visibleArea
+            let x = visible.minX + marker.frame.midX - visible.width / 2
+            scroll(to: CGPoint(x: min(max(0, x), max(0, columns.size.width - visible.width)), y: visible.minY))
+            drawDiff()
+        }
         openRemoval(name)
         return true
     }
 
     func drawDiff() {
         let state = comparison
-        guard !state.passages.isEmpty || !state.buttons.isEmpty else { return }
         guard columns.frames.count == pages.count else { return }
+        if state.passages.isEmpty {
+            state.ticks.removeFromSuperlayer()
+            for button in state.buttons.values { button.removeFromSuperview() }
+            state.buttons.removeAll()
+            state.members.removeAll()
+            dismissRemoval()
+            return
+        }
+
         let visible = visibleArea
-        var active = Set<String>()
-        var positions: [CGPoint] = []
+        var members: [String: DiffMarker] = [:]
+        var buttons: [String: DiffMarker] = [:]
+        var layouts: [Int: (source: SourcePage, crop: CGRect, layout: RemovalLayout)] = [:]
+        var occupied: [CGRect] = []
+        let ticks = CGMutablePath()
         for i in columns.pages(in: visible) {
             let page = pages[i], frame = columns.frames[i]
-            let anchors = page.source.anchors.filter { state.passages[$0.key] != nil }.sorted {
-                $0.value.y == $1.value.y ? $0.value.x < $1.value.x : $0.value.y > $1.value.y
+            let crop = page.geometry.crop
+            let layout: RemovalLayout
+            if let cached = state.layouts[i], cached.source === page.source, cached.crop == crop {
+                layout = cached.layout
+            } else {
+                let anchors = page.source.anchors.filter { state.passages[$0.key] != nil }
+                guard !anchors.isEmpty else { continue }
+                layout = RemovalLayout(text: page.source.text, anchors: anchors, crop: crop)
             }
-            for (name, point) in anchors {
-                guard !active.contains(name), !readingMode || page.geometry.crop.insetBy(dx: -2, dy: -2).contains(point) else { continue }
-                let caret = documentRect(CGRect(origin: point, size: .zero), page: i).origin
-                guard visible.insetBy(dx: -1, dy: -1).contains(caret) else { continue }
-
-                // Keep the control outside this line's ink. Include superscripts
-                // and adjacent runs, stopping at a two-column gutter.
-                let band = documentRect(page.source.text.band(at: point), page: i).intersection(frame)
-                let left = band.isEmpty || (caret.x < band.midX && (band.width > 130 || state.passages[name]?.formula == true))
-                let edge = band.isEmpty ? caret.x : (left ? band.minX : band.maxX)
-                var x = min(max(edge + (left ? -12 : 12) - visible.minX, 10), visible.width - 11)
-                let origin = caret.y - visible.minY - min(6, 4 * zoom)
-                var y = min(max(10, origin), visible.height - 10)
-                // Keep neighbouring lines distinct even at a small zoom.
-                for other in positions where abs(other.x - x) < 18 && (6..<18).contains(abs(other.y - y)) {
-                    x = min(max(other.x + (left ? -19 : 19), 10), visible.width - 11)
-                }
-                while positions.contains(where: { abs($0.x - x) < 18 && abs($0.y - y) < 18 }) { y += 18 }
-                if y > visible.height - 9 {
-                    y = origin
-                    while positions.contains(where: { abs($0.x - x) < 18 && abs($0.y - y) < 18 }) { y -= 18 }
-                }
-                positions.append(CGPoint(x: x, y: y))
+            layouts[i] = (page.source, crop, layout)
+            let text = layout.lines.map { documentRect($0, page: i) }
+            let area = frame.insetBy(dx: 1 - ColumnLayout.side, dy: 0)
+            for group in layout.groups {
+                let line = documentRect(group.line, page: i)
+                guard visible.minY..<visible.maxY ~= line.midY else { continue }
+                let names = group.anchors.map(\.name).filter { members[$0] == nil }
+                guard let name = names.first else { continue }
+                let height = min(14, max(8, line.height * 1.25))
+                let size = DiffMarker.size(count: names.count, height: height)
+                guard let marker = RemovalLayout.markerFrame(line: line, side: group.side, size: size, in: area,
+                                                             text: text, occupied: occupied) else { continue }
                 let button = state.buttons[name] ?? DiffMarker()
                 if button.superview == nil {
-                    if let card = state.card { addSubview(button, positioned: .below, relativeTo: card) } else { addSubview(button) }
-                    state.buttons[name] = button
+                    if let card = state.card {
+                        addSubview(button, positioned: .below, relativeTo: card)
+                    } else {
+                        addSubview(button)
+                    }
                     button.action = #selector(markerClicked(_:))
                     button.target = self
-                    button.destination = name
                 }
-                button.tag = page.sourceIndex + 1
-                button.frame = CGRect(x: x - 9, y: y - 9, width: 18, height: 18)
-                button.configure(dark: dark, page: button.tag,
-                                 target: CGPoint(x: caret.x - visible.minX - x, y: caret.y - visible.minY - y + (y > origin + 8 ? 5 : 2)))
-                active.insert(name)
+                button.frame = marker.offsetBy(dx: -visible.minX, dy: -visible.minY)
+                button.isHidden = !visible.intersects(marker)
+                button.configure(dark: dark, names: names, page: page.sourceIndex + 1)
+                occupied.append(marker)
+                buttons[name] = button
+                for name in names { members[name] = button }
+            }
+            for tick in layout.ticks {
+                let rect = documentRect(tick, page: i).intersection(frame)
+                if visible.intersects(rect) {
+                    let local = rect.insetBy(dx: max(0, (rect.width - 1.6) / 2), dy: max(0, (rect.height - 6) / 2))
+                        .offsetBy(dx: -visible.minX, dy: -visible.minY)
+                    ticks.addRoundedRect(in: local, cornerWidth: local.width / 2, cornerHeight: local.width / 2)
+                }
             }
         }
-        for (name, button) in state.buttons where !active.contains(name) {
-            button.removeFromSuperview()
-            state.buttons[name] = nil
-        }
+        for (name, button) in state.buttons where buttons[name] == nil { button.removeFromSuperview() }
+        state.layouts = layouts
+        state.buttons = buttons
+        state.members = members
+        if state.ticks.superlayer == nil { layer?.insertSublayer(state.ticks, above: scrollView.layer) }
+        state.ticks.frame = bounds
+        state.ticks.fillColor = DiffStyle.color(dark).cgColor
+        state.ticks.path = ticks
         if let card = state.card {
-            let name = card.destination
-            if !active.contains(name) { dismissRemoval() }
-            else if card.passage != state.passages[name] || card.page != state.buttons[name]?.tag
-                    || card.fingerprints != document?.removals[name]?.map(\.fingerprint) {
-                openRemoval(name)
+            guard let button = members[card.destination], !button.isHidden else { dismissRemoval(); return }
+            if card.page != button.tag || card.rows.map(\.entry) != removalEntries(button) {
+                openRemoval(card.destination)
             } else {
                 positionRemoval()
             }
-        } else if let name = state.pending {
-            if !active.contains(name) { dismissRemoval() }
-            else if document?.removals[name] != nil { openRemoval(name) }
         }
     }
 
     @objc private func markerClicked(_ sender: DiffMarker) {
-        if comparison.card?.destination == sender.destination || comparison.pending == sender.destination {
+        if sender.names.contains(comparison.card?.destination ?? "") {
             dismissRemoval()
             return
         }
+        guard let name = sender.names.first else { return }
         clearSelection()
-        onRemovalSelected?(sender.destination)
-        openRemoval(sender.destination)
+        onRemovalSelected?(name)
+        openRemoval(name)
+    }
+
+    private func removalEntries(_ button: DiffMarker) -> [RemovalCard.Entry] {
+        button.names.compactMap { name in
+            comparison.passages[name].map { passage in
+                RemovalCard.Entry(destination: name, passage: passage, cuts: document?.removals[name] ?? [])
+            }
+        }
     }
 
     private func openRemoval(_ name: String) {
         let state = comparison
-        let expanded = state.card?.destination == name && state.card?.expanded == true
-        dismissRemoval()
-        guard let passage = state.passages[name], let button = state.buttons[name] else { return }
-        guard let cuts = document?.removals[name] else {
-            state.pending = name
+        guard let button = state.members[name], !button.isHidden else { dismissRemoval(); return }
+        let entries = removalEntries(button)
+        let previous = state.card
+        if let previous, previous.page == button.tag, previous.rows.map(\.entry) == entries {
+            previous.destination = name
+            positionRemoval()
+            previous.showDestination()
             return
         }
-        let card = RemovalCard(destination: name, passage: passage, label: state.label, page: button.tag, cuts: cuts)
-        card.expanded = expanded
+        dismissRemoval()
+        let expanded = Set(previous?.rows.filter(\.expanded).map(\.entry.destination) ?? [])
+        let card = RemovalCard(destination: name, entries: entries, label: state.label, page: button.tag, expanded: expanded)
         card.resizeCard = { [weak self] in self?.positionRemoval() }
         card.close = { [weak self] in self?.dismissRemoval() }
-        card.onComment = { [weak self] in self?.onRemovalComment?(name) }
+        card.onComment = { [weak self] in self?.onRemovalComment?($0) }
         state.card = card
         addSubview(card)
         positionRemoval()
+        card.showDestination()
     }
 
     func dismissRemoval() {
-        comparison.pending = nil
-        comparison.connector.removeFromSuperlayer()
         comparison.card?.removeFromSuperview()
         comparison.card = nil
     }
 
     private func positionRemoval() {
         guard let card = comparison.card else { return }
-        guard let button = comparison.buttons[card.destination] else { dismissRemoval(); return }
-        let base: CGFloat = card.passage.formula ? 248 : 310
-        let width = min(max(base, ceil(card.ink.widest * 1.2) + 28), max(160, visibleSize.width - 32))
-        let size = card.measure(width: width, maxHeight: max(110, visibleSize.height * 0.6), dark: dark)
+        guard let button = comparison.members[card.destination] else { dismissRemoval(); return }
+        let width = min(card.preferredWidth, max(80, visibleSize.width - 16))
+        let size = card.measure(width: width, maxHeight: min(max(90, visibleSize.height * 0.6), visibleSize.height - 16), dark: dark)
         let marker = button.frame
-        let left = marker.midX < visibleSize.width / 2
-        let side = CGRect(x: left ? marker.minX - size.width - 16 : marker.maxX + 16,
-                          y: marker.midY - size.height / 2, width: size.width, height: size.height)
-        let beside = !readingMode && side.minX >= 8 && side.maxX <= visibleSize.width - 8
-            && !comparison.buttons.values.contains { side.intersects($0.frame) }
-        let below = marker.midY + size.height + 70 <= visibleSize.height
-        let y: CGFloat
+        let left = marker.minX - size.width - 9
+        let right = marker.maxX + 9
+        let yBeside = marker.midY - size.height / 2
         let x: CGFloat
-        if beside {
-            x = side.minX
-            y = side.minY
+        let y: CGFloat
+        if marker.midX <= visibleSize.width / 2, right + size.width <= visibleSize.width - 8 {
+            x = right
+            y = yBeside
+        } else if left >= 8 {
+            x = left
+            y = yBeside
+        } else if right + size.width <= visibleSize.width - 8 {
+            x = right
+            y = yBeside
         } else {
-            x = left ? marker.maxX + 8 : marker.minX - size.width - 8
-            y = below ? marker.maxY + 48 : marker.minY - size.height - 48
+            x = marker.midX - size.width / 2
+            y = marker.maxY + size.height + 16 <= visibleSize.height ? marker.maxY + 9 : marker.minY - size.height - 9
         }
         card.frame = CGRect(x: min(max(x, 8), max(8, visibleSize.width - size.width - 8)),
                             y: min(max(y, 8), max(8, visibleSize.height - size.height - 8)),
                             width: size.width, height: size.height)
-        let guide = comparison.connector
-        if guide.superlayer == nil { layer?.insertSublayer(guide, below: button.layer) }
-        guide.frame = bounds
-        guide.fillColor = nil
-        guide.strokeColor = DiffStyle.color(dark).cgColor
-        guide.lineWidth = 0.8
-        let path = CGMutablePath()
-        let cardY = beside ? min(max(marker.midY, card.frame.minY + 12), card.frame.maxY - 12)
-            : (below ? marker.maxY + 6 : marker.minY - 6)
-        let cardX = min(max(marker.midX, card.frame.minX + 16), card.frame.maxX - 16)
-        path.move(to: CGPoint(x: marker.midX, y: marker.midY))
-        path.addLine(to: CGPoint(x: marker.midX, y: cardY))
-        path.addLine(to: CGPoint(x: cardX, y: cardY))
-        path.addLine(to: CGPoint(x: cardX, y: card.frame.midY))
-        guide.path = path
-    }
-}
-
-extension PageText {
-    func band(at point: CGPoint) -> CGRect {
-        var result = CGRect(x: point.x, y: point.y, width: 0.1, height: 1)
-        let runs = lines.map(\.rect).filter { $0.minY <= point.y + 3 && $0.maxY >= point.y - 1 }
-        for rect in runs.sorted(by: { $0.minX > $1.minX }) where rect.maxX >= result.minX - 10 && rect.minX <= point.x {
-            result = result.union(rect)
-        }
-        for rect in runs.sorted(by: { $0.minX < $1.minX }) where rect.minX <= result.maxX + 10 && rect.maxX >= point.x {
-            result = result.union(rect)
-        }
-        return result
     }
 }
