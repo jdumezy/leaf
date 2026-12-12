@@ -8,6 +8,7 @@ final class GitService {
     private(set) var changedFiles = 0
     private(set) var lastMessage: String?
     private(set) var lastCommitFailed = false
+    private var checked = false
 
     /// Posted after a commit from Leaf, so editors refresh their change bars.
     static let didCommit = Notification.Name("LeafGitDidCommit")
@@ -27,6 +28,12 @@ final class GitService {
                 count = status.output.split(separator: "\n").count
             }
             DispatchQueue.main.async {
+                if !self.checked {
+                    LeafLog.event("git: \(root.path) \(isRepo ? "is a repository" : "is not a repository")")
+                } else if isRepo != self.isRepository {
+                    LeafLog.event("git: \(root.path) \(isRepo ? "became a repository" : "is no longer a repository (.git gone)")")
+                }
+                self.checked = true
                 self.isRepository = isRepo
                 self.changedFiles = count
             }
@@ -34,7 +41,8 @@ final class GitService {
     }
 
     func initialize() {
-        _ = Self.git(["init"], in: root)
+        let result = Self.git(["init"], in: root)
+        LeafLog.event("git init in \(root.path): exit \(result.status). \(Self.firstLine(result.output))")
         refresh()
     }
 
@@ -43,8 +51,9 @@ final class GitService {
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         let msg = message ?? "Update \(formatter.string(from: Date()))"
         DispatchQueue.global(qos: .userInitiated).async { [root] in
-            _ = Self.git(["add", "-A", "--", "."], in: root)
+            let added = Self.git(["add", "-A", "--", "."], in: root)
             let result = Self.git(["commit", "-m", msg], in: root)
+            LeafLog.event("git commit in \(root.path): add exit \(added.status), commit exit \(result.status). \(Self.firstLine(result.output))")
             DispatchQueue.main.async {
                 self.lastCommitFailed = result.status != 0
                 if result.status == 0 { NotificationCenter.default.post(name: Self.didCommit, object: self) }
@@ -53,6 +62,10 @@ final class GitService {
                 self.refresh()
             }
         }
+    }
+
+    private static func firstLine(_ output: String) -> String {
+        output.split(separator: "\n").first.map { String($0.prefix(160)) } ?? ""
     }
 
     @discardableResult

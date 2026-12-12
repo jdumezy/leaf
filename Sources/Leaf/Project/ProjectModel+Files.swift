@@ -15,7 +15,11 @@ extension ProjectModel {
             return
         }
         if buffers[url] == nil {
-            guard let buffer = TextBuffer(url: url) else { return }
+            guard let buffer = TextBuffer(url: url) else {
+                LeafLog.event("could not open \(LeafLog.name(url))")
+                return
+            }
+            LeafLog.event("opened \(LeafLog.name(url)) (\(buffer.storage.length / 1024) KB)")
             buffer.onEdit = { [weak self, weak buffer] in
                 guard let self, let buffer else { return }
                 self.bufferEdited(buffer)
@@ -35,6 +39,7 @@ extension ProjectModel {
             let after = selectedFile.flatMap { openTabs.firstIndex(of: $0) }.map { $0 + 1 } ?? openTabs.count
             openTabs.insert(url, at: after)
         }
+        if selectedFile != url { LeafLog.note("tab \(url.lastPathComponent)") }
         selectedFile = url
         lintDiagnostics = []
         scheduleAnalysis()
@@ -45,6 +50,7 @@ extension ProjectModel {
 
     func closeTab(_ url: URL) {
         guard let index = openTabs.firstIndex(of: url) else { return }
+        LeafLog.note("closed tab \(url.lastPathComponent)")
         if let buffer = buffers[url] {
             buffer.save()
             // Unsaved edits that clash with the disk: decide first, don't drop them.
@@ -221,6 +227,7 @@ extension ProjectModel {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, !trimmed.contains("/") || folder == false else { return }
         let url = parent.appendingPathComponent(trimmed)
+        LeafLog.event("new \(folder ? "folder" : "file") \(url.path)")
         do {
             if folder {
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -253,7 +260,11 @@ extension ProjectModel {
     private func move(_ url: URL, to target: URL) {
         guard !FileManager.default.fileExists(atPath: target.path) else { NSSound.beep(); return }
         saveAll()  // also covers open files inside a moved folder
-        do { try FileManager.default.moveItem(at: url, to: target) } catch { NSSound.beep(); return }
+        do { try FileManager.default.moveItem(at: url, to: target) } catch {
+            LeafLog.event("move failed: \(url.path) to \(target.path): \(error.localizedDescription)")
+            NSSound.beep(); return
+        }
+        LeafLog.event("moved \(url.path) to \(target.path)")
         fileVanished(url, movedTo: target)
         if mainFile == url { mainFile = target; compiler.mainFile = target }
         tree = FileNode.scan(root)
@@ -282,7 +293,11 @@ extension ProjectModel {
 
     func moveToTrash(_ url: URL) {
         saveAll()
-        do { try FileManager.default.trashItem(at: url, resultingItemURL: nil) } catch { NSSound.beep(); return }
+        do { try FileManager.default.trashItem(at: url, resultingItemURL: nil) } catch {
+            LeafLog.event("move to Trash failed: \(url.path): \(error.localizedDescription)")
+            NSSound.beep(); return
+        }
+        LeafLog.event("moved \(url.path) to the Trash")
         fileVanished(url)
         tree = FileNode.scan(root)
         if mainFile == url { detectMainFile() }

@@ -97,6 +97,7 @@ final class LeafTextView: NSTextView {
     // MARK: Keys
 
     override func keyDown(with event: NSEvent) {
+        LeafLog.note("key")   // never the character itself
         let hitch = HitchLog.begin()
         defer { HitchLog.end(hitch, "editor keyDown") }
         if let popupKeyHandler, popupKeyHandler(event) { return }

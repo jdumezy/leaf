@@ -246,6 +246,7 @@ final class TextBuffer {
             markSaved()
             return true
         } catch {
+            LeafLog.event("save failed for \(LeafLog.name(url)): \(error.localizedDescription)")
             NSSound.beep()
             return false
         }
@@ -261,15 +262,18 @@ final class TextBuffer {
             return false
         }
         guard isDirty else {
+            LeafLog.event("reloaded \(LeafLog.name(url)) from disk (changed outside Leaf)")
             diskText = disk
             if disk != storage.string { replaceAll(with: disk) }
             markSaved()
             return true
         }
         guard let merged = Merge3.merge(base: diskText, ours: storage.string, theirs: disk) else {
+            LeafLog.event("conflict on \(LeafLog.name(url)): changed outside Leaf while it had unsaved edits")
             markConflict()
             return false
         }
+        LeafLog.event("merged outside changes into \(LeafLog.name(url))")
         diskText = disk
         if merged != storage.string { replaceAll(with: merged) }   // still dirty: autosave writes the merge
         return true

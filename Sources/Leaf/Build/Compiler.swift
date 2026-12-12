@@ -168,6 +168,8 @@ final class Compiler {
 
     private func start(args: [String], main: URL) {
         let latexmk = Toolchain.which("latexmk")?.path ?? "/Library/TeX/texbin/latexmk"
+        let started = "build started: \(LeafLog.name(main))\(args.contains("-g") ? " (clean)" : "")"
+        if currentIsAutomatic { LeafLog.note(started) } else { LeafLog.event(started) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: latexmk)
         p.arguments = args
@@ -248,6 +250,9 @@ final class Compiler {
             pdfGeneration += 1
         }
         state = (status == 0 && errorCount == 0) ? .succeeded : .failed
+        let summary = String(format: "build finished in %.1f s: exit %d, %d errors, %d warnings",
+                             lastDuration, status, errorCount, warningCount)
+        if currentIsAutomatic && status == 0 { LeafLog.note(summary) } else { LeafLog.event(summary) }
         onFinish?()
     }
 

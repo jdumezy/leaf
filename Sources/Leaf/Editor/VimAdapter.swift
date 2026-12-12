@@ -83,6 +83,7 @@ final class TextViewVimBuffer: VimBuffer {
 
     func endEditGroup() {
         guard depth > 0 else { return }
+        if depth == 1 { LeafLog.note("vim edit ended") }
         depth -= 1
         guard depth == 0, let step else { return }
         self.step = nil

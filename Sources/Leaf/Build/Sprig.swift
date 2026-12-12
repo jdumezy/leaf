@@ -65,6 +65,7 @@ final class Sprig {
     private static let memoryWatch: DispatchSourceMemoryPressure = {
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         source.setEventHandler {
+            LeafLog.event("macOS memory pressure: \(source.data.contains(.critical) ? "critical" : "warning")")
             Sprig.pausedUntil = Date().addingTimeInterval(source.data.contains(.critical) ? 300 : 60)
             Sprig.active?.fallBack("macOS is short of memory; paused for a moment", counts: false)
         }
@@ -134,6 +135,7 @@ final class Sprig {
             return
         }
         _ = Self.memoryWatch
+        LeafLog.event("live preview starting: \(LeafLog.name(main)) with \(engine)")
         if let other = Self.active, other !== self { other.stop() }
         Self.active = self
 
@@ -212,6 +214,7 @@ final class Sprig {
     }
 
     fileprivate func fallBack(_ reason: String, counts: Bool = true) {
+        LeafLog.event("live preview off: \(reason)")
         stop()
         state = .fallback(reason)
         // Shell escape is refused on purpose and won't change by retrying.
@@ -326,6 +329,7 @@ final class Sprig {
             let fonts = fontTable
             DispatchQueue.main.async {
                 guard self.accepts(generation) else { return }
+                LeafLog.note("live page \(page) updated")
                 self.serial += 1
                 self.pageUpdate = PageUpdate(serial: self.serial, page: page, content: .displayList(data, fonts: fonts))
             }

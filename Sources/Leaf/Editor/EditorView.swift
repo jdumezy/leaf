@@ -402,6 +402,7 @@ struct EditorView: NSViewRepresentable {
         }
 
         @objc func editorScrolled(_ note: Notification) {
+            LeafLog.note("editor scroll")
             guard let preview, preview.isShown, let textView else { return }
             let caret = textView.selectedRange().location
             guard let region = textView.highlighter.mathRegion(at: caret),
@@ -443,6 +444,7 @@ struct EditorView: NSViewRepresentable {
         /// The spell checker's language is app-wide: re-apply this project's when its window comes forward.
         @objc func windowBecameKey(_ notification: Notification) {
             guard let window = notification.object as? NSWindow, window === textView?.window else { return }
+            LeafLog.note("window became key")
             reloadCommitted()
             guard let language else { return }
             self.language = nil

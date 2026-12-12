@@ -240,7 +240,7 @@ extension InteractionTimingTests {
 
     func testHitchLoggerIdentifiesMainThreadWork() {
         var labels: [String] = []
-        let log = HitchLog { _, label, _ in labels.append(label) }
+        let log = HitchLog { _, label, _, _ in labels.append(label) }
         log.install()
         DispatchQueue.main.async {
             let start = ProcessInfo.processInfo.systemUptime
@@ -249,5 +249,23 @@ extension InteractionTimingTests {
         }
         RunLoop.main.run(until: Date().addingTimeInterval(0.080))
         XCTAssertTrue(labels.contains("test stall"))
+    }
+
+    /// The stall sampler records where the main thread is while it is stuck.
+    func testStallSamplerRecordsTheMainThreadStack() {
+        var lines: [String] = []
+        let lock = NSLock()
+        let sampler = StallSampler()
+        sampler.sink = { line in lock.lock(); lines.append(line); lock.unlock() }
+        sampler.install(force: true)
+        sampler.turnBegan(at: CACurrentMediaTime())
+        Thread.sleep(forTimeInterval: 0.35)   // the main thread is "stuck" here
+        sampler.turnEnded()
+        Thread.sleep(forTimeInterval: 0.15)
+        lock.lock(); let captured = lines; lock.unlock()
+        XCTAssertFalse(captured.isEmpty)
+        XCTAssertLessThanOrEqual(captured.count, 3)
+        // The stack goes through this test (XCTest) and the sleep (libsystem_kernel).
+        XCTAssertTrue(captured.allSatisfy { $0.contains("libsystem_kernel.dylib") && $0.contains("XCTest") }, "\(captured)")
     }
 }

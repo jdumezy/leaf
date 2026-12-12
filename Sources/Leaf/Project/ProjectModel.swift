@@ -147,6 +147,7 @@ final class ProjectModel {
 
     init(root: URL) {
         self.root = root
+        LeafLog.event("opened project \(root.path)")
         self.settings = ProjectSettings.load(from: root)
         self.pdfDarkPages = UserDefaults.standard.object(forKey: "pdfDarkPages:" + root.path) as? Bool
         self.pdfReadingMode = UserDefaults.standard.bool(forKey: "pdfReadingMode:" + root.path)
