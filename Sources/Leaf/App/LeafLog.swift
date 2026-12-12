@@ -109,9 +109,9 @@ final class LogFile {
     }
 }
 
-/// Samples the main thread while it is stuck: every 100 ms (only while Leaf is the active app)
-/// it checks whether the current main-thread turn has run for 80 ms or more and, if so, records
-/// up to three stacks for that turn. Frames are written as image+offset (symbolicate with atos).
+/// Samples the main thread while it is stuck: every 40 ms (only while Leaf is the active app)
+/// it checks whether the current main-thread turn has run for 70 ms or more and, if so, records
+/// up to three stacks for that turn, at least 100 ms apart, so any freeze of 110 ms is caught. Frames are written as image+offset (symbolicate with atos).
 final class StallSampler: @unchecked Sendable {
     static let shared = StallSampler()
 
@@ -159,17 +159,20 @@ final class StallSampler: @unchecked Sendable {
     private func loop() {
         var sampledTurn: UInt64 = 0
         var samples = 0
+        var lastSample = 0.0
         while true {
             if !isActive.load(ordering: .relaxed) { wake.wait(); continue }
-            usleep(100_000)
+            usleep(40_000)
             let bits = turnStart.load(ordering: .relaxed)
             guard bits != 0 else { continue }
-            let running = CACurrentMediaTime() - Double(bitPattern: bits)
-            guard running >= 0.08 else { continue }
+            let now = CACurrentMediaTime()
+            let running = now - Double(bitPattern: bits)
+            guard running >= 0.07 else { continue }
             let id = turnID.load(ordering: .relaxed)
-            if id != sampledTurn { sampledTurn = id; samples = 0 }
-            guard samples < 3 else { continue }
+            if id != sampledTurn { sampledTurn = id; samples = 0; lastSample = 0 }
+            guard samples < 3, now - lastSample >= 0.1 else { continue }
             samples += 1
+            lastSample = now
             let count = capture()
             guard count > 0 else { continue }
             let line = String(format: "stall sample (main thread busy %.0f ms so far): ", running * 1000) + describe(count)

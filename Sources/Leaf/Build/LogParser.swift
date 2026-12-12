@@ -45,7 +45,7 @@ enum LogParser {
             let line = lines[i]
 
             // file:line: message (from -file-line-error)
-            if let match = line.firstMatch(of: /^(.+?\.[A-Za-z]+):(\d+): (.*)$/),
+            if let match = line.firstMatch(of: Pattern.fileLineMessage),
                !line.hasPrefix("("), !line.hasPrefix("Package") {
                 let file = resolve(String(match.1))
                 let message = String(match.3)
@@ -53,7 +53,7 @@ enum LogParser {
                 var j = i + 1
                 while j < lines.count, j < i + 8 {
                     let next = lines[j]
-                    if next.firstMatch(of: /^(.+?\.[A-Za-z]+):(\d+):\s/) != nil { break }
+                    if next.firstMatch(of: Pattern.fileLineStart) != nil { break }
                     if next.isEmpty { if context.isEmpty { j += 1; continue } else { break } }
                     context.append(next)
                     j += 1
@@ -75,7 +75,7 @@ enum LogParser {
                 var j = i + 1
                 while j < lines.count, j < i + 10 {
                     let next = lines[j]
-                    if let m = next.firstMatch(of: /^l\.(\d+)/) { lineNo = Int(m.1); context.append(next); break }
+                    if let m = next.firstMatch(of: Pattern.inputLineNumber) { lineNo = Int(m.1); context.append(next); break }
                     context.append(next)
                     j += 1
                 }
@@ -86,15 +86,15 @@ enum LogParser {
             }
 
             // Warnings: LaTeX / Package / Class warnings, possibly continued on following lines.
-            if let match = line.firstMatch(of: /^(?:LaTeX|Package|Class|LaTeX Font|pdfTeX|luaotfload)\s*(?:[A-Za-z0-9_\-.]+\s+)?Warning: (.*)$/) {
+            if let match = line.firstMatch(of: Pattern.warning) {
                 var message = String(match.1)
                 var j = i + 1
-                while j < lines.count, lines[j].firstMatch(of: /^\([A-Za-z0-9_\-.]+\)\s+/) != nil {
+                while j < lines.count, lines[j].firstMatch(of: Pattern.warningContinuation) != nil {
                     message += " " + lines[j].replacing(/^\([A-Za-z0-9_\-.]+\)\s+/, with: "")
                     j += 1
                 }
                 var lineNo: Int?
-                if let m = message.firstMatch(of: /on input line (\d+)/) { lineNo = Int(m.1) }
+                if let m = message.firstMatch(of: Pattern.onInputLine) { lineNo = Int(m.1) }
                 result.append(Diagnostic(severity: .warning, file: currentFile(), line: lineNo, message: message))
                 i = j
                 continue
@@ -103,7 +103,7 @@ enum LogParser {
             // Overfull / underfull boxes. TeX then shows the box's content (which may hold
             // unbalanced parentheses of the text, so it must not touch the file stack) up to a
             // blank line.
-            if let match = line.firstMatch(of: /^(?:Overfull|Underfull) \\[hv]box .*?(?:at lines? (\d+)|$)/) {
+            if let match = line.firstMatch(of: Pattern.boxWarning) {
                 result.append(Diagnostic(severity: .warning, file: currentFile(), line: match.1.flatMap { Int($0) },
                                          message: line))
                 var j = i + 1
@@ -139,7 +139,7 @@ enum LogParser {
         let lines = blg.components(separatedBy: "\n").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\r")) }
         var pending = ""   // BibTeX may print the message on the line before its "---line N of file X"
         for line in lines {
-            if let m = line.firstMatch(of: /^(.*)---line (\d+) of file (.+)$/) {
+            if let m = line.firstMatch(of: Pattern.bibtexError) {
                 var message = String(m.1).trimmingCharacters(in: .whitespaces)
                 if message.isEmpty { message = pending }
                 let name = String(m.3)
@@ -148,10 +148,10 @@ enum LogParser {
                 pending = ""
                 continue
             }
-            if let m = line.firstMatch(of: /^Warning--(.*)$/) {
+            if let m = line.firstMatch(of: Pattern.bibtexWarning) {
                 var message = String(m.1)
                 var file: URL?, lineNo: Int?
-                if let at = message.firstMatch(of: /^(.*?)--line (\d+) of file (.+)$/) {
+                if let at = message.firstMatch(of: Pattern.bibtexWarningAt) {
                     message = String(at.1); lineNo = Int(at.2); file = bibFile(String(at.3))
                 }
                 result.append(Diagnostic(severity: .warning, file: file, line: lineNo, message: message))
@@ -172,10 +172,10 @@ enum LogParser {
                 result.append(Diagnostic(severity: .error, file: nil, line: nil, message: "BibTeX: " + line))
                 continue
             }
-            if let m = line.firstMatch(of: /> (ERROR|WARN) - (.*)$/) {
+            if let m = line.firstMatch(of: Pattern.biberMessage) {
                 let message = String(m.2)
                 var file: URL?, lineNo: Int?
-                if let at = message.firstMatch(of: /([^\/\s,]+\.bib)(?:_\d+\.utf8)?, line (\d+)/) {
+                if let at = message.firstMatch(of: Pattern.biberBibLine) {
                     file = bibFile(String(at.1)); lineNo = Int(at.2)
                 }
                 result.append(Diagnostic(severity: m.1 == "ERROR" ? .error : .warning, file: file, line: lineNo,
@@ -220,4 +220,21 @@ enum LogParser {
             index = line.index(after: index)
         }
     }
+}
+
+/// The parser's patterns, compiled once: a regex literal inside the per-line loop is
+/// compiled again each time it runs, which cost ~130 ms per build on a long log.
+private enum Pattern {
+    nonisolated(unsafe) static let fileLineMessage = /^(.+?\.[A-Za-z]+):(\d+): (.*)$/
+    nonisolated(unsafe) static let fileLineStart = /^(.+?\.[A-Za-z]+):(\d+):\s/
+    nonisolated(unsafe) static let inputLineNumber = /^l\.(\d+)/
+    nonisolated(unsafe) static let warning = /^(?:LaTeX|Package|Class|LaTeX Font|pdfTeX|luaotfload)\s*(?:[A-Za-z0-9_\-.]+\s+)?Warning: (.*)$/
+    nonisolated(unsafe) static let warningContinuation = /^\([A-Za-z0-9_\-.]+\)\s+/
+    nonisolated(unsafe) static let onInputLine = /on input line (\d+)/
+    nonisolated(unsafe) static let boxWarning = /^(?:Overfull|Underfull) \\[hv]box .*?(?:at lines? (\d+)|$)/
+    nonisolated(unsafe) static let bibtexError = /^(.*)---line (\d+) of file (.+)$/
+    nonisolated(unsafe) static let bibtexWarning = /^Warning--(.*)$/
+    nonisolated(unsafe) static let bibtexWarningAt = /^(.*?)--line (\d+) of file (.+)$/
+    nonisolated(unsafe) static let biberMessage = /> (ERROR|WARN) - (.*)$/
+    nonisolated(unsafe) static let biberBibLine = /([^\/\s,]+\.bib)(?:_\d+\.utf8)?, line (\d+)/
 }

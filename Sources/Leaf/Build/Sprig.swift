@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 
 /// Client of the `sprig` helper (docs/sprig.md): a LuaLaTeX kept running with a snapshot
 /// per page, so an edit re-typesets only from its page. Leaf runs at most one at a time, for the
@@ -304,12 +305,23 @@ final class Sprig {
 
     /// Keeps a private copy of a new font table (the engine's directory is emptied when it
     /// restarts), and the one before it a moment, for pages still being drawn with it.
+    /// Deletes a superseded private copy later, off the main thread (a delete on the main
+    /// thread showed up in freezes); slow deletes are logged with their path.
+    private static func removeLater(_ url: URL, after seconds: Double) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) {
+            let start = CACurrentMediaTime()
+            try? FileManager.default.removeItem(at: url)
+            let ms = (CACurrentMediaTime() - start) * 1000
+            if ms > 50 { LeafLog.event(String(format: "slow cleanup: removing %@ took %.0f ms", url.path, ms)) }
+        }
+    }
+
     private func keepFontTable(_ path: String) {
         fontTableSerial += 1
         let copy = copies.appendingPathComponent("fonts-\(fontTableSerial)-\(UUID().uuidString.prefix(6)).ldf")
         guard (try? FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: copy)) != nil else { return }
         if let previous = fontTable {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { try? FileManager.default.removeItem(at: previous) }
+            Self.removeLater(previous, after: 30)
         }
         fontTable = copy
     }
@@ -358,7 +370,7 @@ final class Sprig {
                 self.onFullPDF?()
                 // Keep the previous copy a moment: the view may still be reading it.
                 if let previous {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { try? FileManager.default.removeItem(at: previous) }
+                    Self.removeLater(previous, after: 5)
                 }
             }
         } else if let reason = event["fallback"] as? String {
