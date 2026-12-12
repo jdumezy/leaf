@@ -8,20 +8,26 @@ public struct SourceClick: Equatable, Sendable {
     public var x: Double
     public var y: Double
     public var word: String?
+    /// A stable SyncTeX query point for clicks and selection starts in the same word.
+    public var wordPoint: CGPoint?
     /// The source file and 1-based line of the glyph clicked, when the page knows them (live
     /// pages from display lists); otherwise SyncTeX has to be asked.
     public var sourceFile: String?
     public var sourceLine: Int?
+    /// Nearby text for distinguishing repeated words. Never included in the event log.
+    public var before = ""
+    public var after = ""
 }
 
 /// Text selected in the PDF: where it starts on the original page (0-based page, points from the
 /// top-left) and its text.
 public struct VellumSelection: Equatable, Sendable {
-    public var page: Int
-    public var x: Double
-    public var y: Double
+    public var start: SourceClick
     public var text: String
     public var addition: String?
+    public var page: Int { start.page }
+    public var x: Double { start.x }
+    public var y: Double { start.y }
 }
 
 /// Vellum's PDF view. Pages are rendered off the main thread by CoreGraphics into
@@ -258,7 +264,8 @@ public final class VellumView: NSView {
             // have moved in the source (a line inserted above) or its links changed: the new
             // page replaces the old one without a render (images are keyed by fingerprint).
             if source.fingerprint != 0, old.fingerprint == source.fingerprint {
-                if old.anchors == source.anchors, old.list?.lines == source.list?.lines, old.list?.linkOps == source.list?.linkOps {
+                if old.anchors == source.anchors, old.list?.lines == source.list?.lines, old.list?.linkOps == source.list?.linkOps,
+                   old.list?.fonts.files == source.list?.fonts.files {
                     DispatchQueue.main.async { completion?(false) }
                     return
                 }

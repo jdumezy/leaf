@@ -20,7 +20,7 @@ final class PDFComparison {
         func removalAnchor(_ name: String) -> PDFTextAnchor? {
             guard let (file, change) = changes.first(where: { $0.change.destination == name }),
                   let text = change.removed else { return nil }
-            return PDFTextAnchor(page: 0, x: 0, y: 0, text: text, source: .init(file: file, line: change.line))
+            return PDFTextAnchor(start: nil, text: text, source: .init(file: file, line: change.line))
         }
 
         func additionSource(_ span: String) -> PDFTextAnchor.Source? {

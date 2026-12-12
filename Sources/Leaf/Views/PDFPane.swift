@@ -1,16 +1,15 @@
 import SwiftUI
 import Vellum
 
-/// Text selected in the PDF, located on the original PDF: 1-based page, point from the top.
-struct PDFTextAnchor: Hashable, Identifiable {
+/// Text selected in the PDF: where it starts (for the source resolver) and its text. In Compare
+/// mode a removal or a blue addition already knows its real source line.
+struct PDFTextAnchor: Equatable, Identifiable {
     struct Source: Hashable {
         let file: URL
         let line: Int
     }
-    var id: Self { self }
-    var page: Int
-    var x: Double
-    var y: Double
+    let id = UUID()
+    var start: SourceClick?
     var text: String
     var source: Source?
 }
@@ -44,6 +43,15 @@ enum SyncTeX {
         guard let page, let h, let v else { return nil }
         // synctex reports top-left based coordinates; flipped later against the page height.
         return PDFSyncTarget(page: page, rect: CGRect(x: h, y: v, width: max(w ?? 40, 40), height: max(hh ?? 10, 10)))
+    }
+
+    static func sourceHint(_ click: SourceClick, main: URL, pdf: URL) -> (URL, Int)? {
+        if let path = click.sourceFile, let line = click.sourceLine {
+            let file = URL(fileURLWithPath: path, relativeTo: main.deletingLastPathComponent())
+            return (file.standardizedFileURL, max(0, line - 1))
+        }
+        let point = click.wordPoint ?? CGPoint(x: click.x, y: click.y)
+        return backward(pdf: pdf, page: click.page + 1, x: point.x, y: point.y)
     }
 
     /// PDF location → source file and 0-based line.
@@ -100,13 +108,8 @@ struct PDFPane: View {
                            comparison: model.comparison, onRemovalComment: { name in
                                removal = model.comparison.locations.removalAnchor(name)
                            }, dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
-                           fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { click in
-                    if let file = click.sourceFile, let line = click.sourceLine {
-                        model.syncFromSource(file: file, line: line, word: click.word)
-                    } else {
-                        model.syncFromPDF(page: click.page + 1, x: click.x, y: click.y, word: click.word)
-                    }
-                }, onSelect: { anchor in
+                           fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { model.syncFromPDF($0) },
+                           onSelect: { anchor in
                     if model.pdfSelection != anchor { model.pdfSelection = anchor }
                 }, onSelectionRect: { rect in
                     if selectionRect != rect { selectionRect = rect }
@@ -227,7 +230,7 @@ private struct VellumPane: NSViewRepresentable {
         view.onRemovalComment = onRemovalComment
         view.onSelection = { selection in
             onSelect(selection.map {
-                PDFTextAnchor(page: $0.page + 1, x: $0.x, y: $0.y, text: $0.text,
+                PDFTextAnchor(start: $0.start, text: $0.text,
                               source: $0.addition.flatMap(comparison.locations.additionSource))
             })
         }
