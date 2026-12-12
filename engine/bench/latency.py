@@ -21,7 +21,7 @@ Run it under scripts/guard.py (it starts LuaLaTeX, which forks):
       python3 -I engine/bench/latency.py article_p2 --sprig engine/target/release/sprig ...
 `bench/run_matrix.sh` runs every case.
 """
-import argparse, json, os, re, signal, subprocess, sys, time
+import argparse, ctypes, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 from statistics import median
 
@@ -57,6 +57,35 @@ def engine_pids():
         if int(pgid) == group and int(pid) != me and re.search(r"(sprig|luahbtex|luatex|lualatex)$", comm.strip()):
             pids.append(int(pid))
     return pids
+
+
+def idle_usage(host, snapshots, seconds):
+    """Measure the host separately from its parked snapshots without polling either."""
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    timebase = (ctypes.c_uint32 * 2)()
+    ctypes.CDLL(None).mach_timebase_info(ctypes.byref(timebase))
+
+    def sample(pid):
+        # Darwin rusage_info_v0: UUID, user/system ticks, wakeups, paging and memory counters.
+        info = (ctypes.c_uint64 * 12)()
+        if lib.proc_pid_rusage(pid, 0, ctypes.byref(info)) != 0:
+            raise OSError(ctypes.get_errno(), f"proc_pid_rusage({pid})")
+        return info
+
+    pids = [host] + snapshots
+    before = [sample(pid) for pid in pids]
+    time.sleep(seconds)
+    after = [sample(pid) for pid in pids]
+
+    def delta(pairs):
+        ticks = sum((b[2] - a[2]) + (b[3] - a[3]) for a, b in pairs)
+        return dict(cpu_ms=round(ticks * timebase[0] / timebase[1] / 1e6, 3),
+                    package_wakeups=sum(b[4] - a[4] for a, b in pairs),
+                    interrupt_wakeups=sum(b[5] - a[5] for a, b in pairs))
+
+    pairs = list(zip(before, after))
+    return dict(seconds=seconds, host=delta(pairs[:1]), snapshots=delta(pairs[1:]),
+                snapshot_count=len(snapshots), host_footprint_mib=round(after[0][9] / 1048576, 2))
 
 
 def footprint_mb(pids, scratch):
@@ -108,6 +137,7 @@ def main():
     ap.add_argument("--format", default="dl", choices=["dl", "pdf"])
     ap.add_argument("--memory", action="store_true", help="also measure footprint and released anonymous memory")
     ap.add_argument("--noop", action="store_true", help="also send no-op edits (duplicate, trailing space, comment)")
+    ap.add_argument("--idle-sample", type=float, default=0, help="sample idle CPU and wakeups for this many seconds before editing")
     ap.add_argument("--idle", type=int, default=None, help="idle_continue_ms (default: never continue)")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--open", action="append", default=[], help="extra open-request field, key=JSON value")
@@ -169,6 +199,11 @@ def main():
         result["pages"] = done.get("pages")
         time.sleep(0.1)
         send({"visible": [vis, vis]})
+        if a.idle_sample > 0:
+            send({"stats": True})
+            _, st = readto(lambda e: "stats" in e)
+            snapshots = [s["pid"] for s in st["stats"]["per_snapshot"]]
+            result["idle_usage"] = idle_usage(p.pid, snapshots, a.idle_sample)
         for i in range(a.reps):
             text = src.replace(old, new.replace("{}", str(i + 1)))
             n0 = len(events)
@@ -246,7 +281,7 @@ def main():
         with open(a.out, "a") as f:
             f.write(line + "\n")
     print(json.dumps({k: result.get(k) for k in ("case", "label", "median_ms", "worst_ms", "snapshots",
-                                                  "footprint_mb", "first_run_ms")}),
+                                                  "footprint_mb", "first_run_ms", "idle_usage")}),
           [(s["ms"], s["kind"], s["why"]) for s in result["samples"]], result["noop"] or "")
 
 

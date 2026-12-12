@@ -55,9 +55,7 @@ extension ProjectModel {
         guard !toIndex.isEmpty else { return }
         let index = bib
         DispatchQueue.global(qos: .userInitiated).async {
-            for url in toIndex {
-                if let data = try? Data(contentsOf: url) { index.setFile(url, contents: data) }
-            }
+            for url in toIndex { index.loadFile(url) }
             let count = index.count
             DispatchQueue.main.async { self.bibEntryCount = count }
         }

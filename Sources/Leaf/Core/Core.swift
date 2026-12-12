@@ -140,12 +140,8 @@ final class BibIndex: @unchecked Sendable {
     init() { handle = leaf_bib_new() }
     deinit { leaf_bib_free(handle) }
 
-    func setFile(_ url: URL, contents: Data) {
-        url.path.withCString { path in
-            contents.withUnsafeBytes { bytes in
-                leaf_bib_set_file(handle, path, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
-            }
-        }
+    func loadFile(_ url: URL) {
+        url.path.withCString { leaf_bib_load_file(handle, $0) }
     }
 
     func removeFile(_ url: URL) {

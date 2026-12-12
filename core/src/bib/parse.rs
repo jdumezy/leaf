@@ -1,4 +1,6 @@
-use std::ops::Range;
+use std::borrow::Cow;
+use std::ops::{Deref, Range};
+use std::sync::{Arc, Mutex, Weak};
 
 pub(super) const TITLE: usize = 0;
 pub(super) const AUTHOR: usize = 1;
@@ -59,15 +61,65 @@ pub(super) struct Entry {
 
 pub(super) struct File {
     pub path: String,
+    pub parsed: Arc<ParsedFile>,
+}
+
+impl Deref for File {
+    type Target = ParsedFile;
+
+    fn deref(&self) -> &ParsedFile {
+        &self.parsed
+    }
+}
+
+/// All spans are relative to the source. Only File carries a project-specific path.
+pub(super) struct ParsedFile {
     pub source: String,
     pub definitions: Vec<(Span, Value)>,
     pub entries: Vec<Entry>,
 }
 
-impl File {
-    pub fn parse(path: String, contents: &[u8]) -> Self {
-        let contents = &contents[..contents.len().min(u32::MAX as usize)];
-        let mut source = String::from_utf8_lossy(contents).into_owned();
+impl ParsedFile {
+    pub fn shared(contents: Cow<'_, [u8]>) -> Arc<Self> {
+        // Small local bibliographies are cheap and usually unique to the project.
+        if contents.len() < 1024 * 1024 {
+            return Arc::new(Self::parse(contents));
+        }
+        static FILES: Mutex<Vec<Weak<ParsedFile>>> = Mutex::new(Vec::new());
+        let lookup = |files: &[Weak<Self>], bytes: &[u8]| {
+            files
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|f| f.source.as_bytes() == bytes)
+        };
+        {
+            let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+            files.retain(|f| f.strong_count() != 0);
+            if let Some(found) = lookup(&files, &contents) {
+                return found;
+            }
+        }
+        // Parsing is independent across projects. Recheck if both parsed a copy concurrently.
+        let parsed = Arc::new(Self::parse(contents));
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = lookup(&files, parsed.source.as_bytes()) {
+            return found;
+        }
+        files.push(Arc::downgrade(&parsed));
+        parsed
+    }
+
+    fn parse(contents: Cow<'_, [u8]>) -> Self {
+        let mut source = match contents {
+            Cow::Borrowed(bytes) => {
+                String::from_utf8_lossy(&bytes[..bytes.len().min(u32::MAX as usize)]).into_owned()
+            }
+            Cow::Owned(mut bytes) => {
+                bytes.truncate(u32::MAX as usize);
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+            }
+        };
         if source.len() > u32::MAX as usize {
             // Replacement characters grew the text: drop the tail.
             let mut end = u32::MAX as usize;
@@ -104,7 +156,6 @@ impl File {
             }
         }
         Self {
-            path,
             source,
             definitions,
             entries,

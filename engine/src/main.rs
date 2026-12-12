@@ -20,7 +20,6 @@ use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
 
 fn main() {
     sys::become_group_leader();
@@ -123,7 +122,7 @@ fn apply_edit(e: &mut Engine, v: &Value) {
 }
 
 /// Edits that queued up behind the one just applied (the engine was busy) join the same
-/// resume, applied in order. Engine events and ticks keep their place in the queue; any other
+/// resume, applied in order. Engine events keep their place in the queue; any other
 /// request ends the run. Returns how many edits were applied.
 fn apply_queued_edits(e: &mut Engine, rx: &mpsc::Receiver<Msg>, queue: &mut VecDeque<Msg>) -> usize {
     while let Ok(m) = rx.try_recv() {
@@ -179,24 +178,27 @@ fn serve() {
             let _ = tx.send(Msg::InputClosed);
         });
     }
-    {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            while tx.send(Msg::Tick).is_ok() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
-    }
     let mut eng: Option<Engine> = None;
     // Messages taken from the channel while looking for edits to coalesce.
     let mut queue: VecDeque<Msg> = VecDeque::new();
     loop {
-        let msg = match queue.pop_front() {
-            Some(m) => m,
-            None => match rx.recv() {
-                Ok(m) => m,
+        let wait = eng.as_ref().and_then(Engine::tick_wait);
+        // Check deadlines even when the channel is continuously busy.
+        let msg = if wait.is_some_and(|duration| duration.is_zero()) {
+            Msg::Tick
+        } else if let Some(msg) = queue.pop_front() {
+            msg
+        } else if let Some(duration) = wait {
+            match rx.recv_timeout(duration) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => Msg::Tick,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(msg) => msg,
                 Err(_) => break,
-            },
+            }
         };
         match msg {
             Msg::Input(line) => {

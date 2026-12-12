@@ -222,3 +222,27 @@ fn bib_background_build_is_coherent() {
     index.set_file("big.bib".into(), big.as_bytes());
     assert_eq!(index.wait_ready(), 20_000);
 }
+
+#[test]
+fn shared_large_bibliographies_keep_project_paths_macros_and_edits() {
+    let a = LeafBibIndex::new();
+    let b = LeafBibIndex::new();
+    let mut bytes = vec![b' '; 1024 * 1024];
+    bytes.extend_from_slice(b"@misc{A, title=conf}");
+    a.set_file("a/crypto.bib".into(), &bytes);
+    b.set_file("b/crypto.bib".into(), &bytes);
+    a.set_file("a/macros.bib".into(), br#"@string{conf="First"}"#);
+    b.set_file("b/macros.bib".into(), br#"@string{conf="Second"}"#);
+    let first = a.search("A", 1);
+    let second = b.search("A", 1);
+    assert!(first.contains("a/crypto.bib") && first.contains("First"));
+    assert!(second.contains("b/crypto.bib") && second.contains("Second"));
+
+    // Same path and length, different contents. The other project keeps the original.
+    let key = bytes.iter().position(|&b| b == b'A').unwrap();
+    bytes[key] = b'B';
+    a.set_file("a/crypto.bib".into(), &bytes);
+    assert!(a.entry_source("A").is_none());
+    assert!(a.entry_source("B").is_some());
+    assert!(b.entry_source("A").is_some());
+}

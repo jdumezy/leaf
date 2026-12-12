@@ -113,11 +113,14 @@ final class BigProjectMemoryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         func pump(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
         let model = ProjectModel(root: dir)
+        defer { withExtendedLifetime(model) {} }
         model.settings.liveCompile = false
         pump(2)
         print("project open: \(footprintMB()) MB")
         let url = dir.appendingPathComponent(name)
+        let start = DispatchTime.now().uptimeNanoseconds
         model.select(url)
+        print("select big file: \(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6) ms")
         pump(2)
         print("big file selected: \(footprintMB()) MB")
         let buffer = try XCTUnwrap(model.buffers[url.standardizedFileURL] ?? model.buffers[url])
@@ -129,7 +132,60 @@ final class BigProjectMemoryTests: XCTestCase {
         }
         pump(3)
         print("after pause work: \(footprintMB()) MB")
+        // The initial latexmk build and the catalog rebuild can outlast the autosave delay.
+        let deadline = Date().addingTimeInterval(60)
+        while model.compiler.state == .running && Date() < deadline { pump(0.1) }
+        XCTAssertNotEqual(model.compiler.state, .running)
+        _ = model.bib.search("gentry", limit: 1)
+        pump(0.5)
+        let before = try usage()
         pump(3)
+        let after = try usage()
+        print("project idle 3 s: \(after.cpuMS - before.cpuMS) ms CPU, \(after.wakeups - before.wakeups) interrupt wakeups")
         print("later: \(footprintMB()) MB")
+    }
+}
+
+private func usage() throws -> (cpuMS: Double, wakeups: UInt64, peakMiB: UInt64) {
+    var info = rusage_info_v4()
+    let status = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+            proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+        }
+    }
+    guard status == 0 else { throw POSIXError(.EIO) }
+    var scale = mach_timebase_info_data_t()
+    mach_timebase_info(&scale)
+    let cpuMS = Double(info.ri_user_time + info.ri_system_time) * Double(scale.numer) / Double(scale.denom) / 1e6
+    return (cpuMS, info.ri_interrupt_wkups, info.ri_lifetime_max_phys_footprint >> 20)
+}
+
+/// Two open projects refer to the same bibliography. Run this alone for a fresh process peak.
+final class BibliographyMemoryTests: XCTestCase {
+    func testSharedBibliography() throws {
+        guard let path = ProcessInfo.processInfo.environment["LEAF_BENCH_BIB"] else { throw XCTSkip("set LEAF_BENCH_BIB") }
+        let url = URL(fileURLWithPath: path)
+        let first = BibIndex(), second = BibIndex()
+        func measure(_ description: String, _ index: BibIndex) throws {
+            let cpu = try usage().cpuMS
+            let start = DispatchTime.now().uptimeNanoseconds
+            index.loadFile(url)
+            let parsed = DispatchTime.now().uptimeNanoseconds
+            XCTAssertFalse(index.search("gentry", limit: 10).isEmpty)
+            let ready = DispatchTime.now().uptimeNanoseconds
+            let indexingCPU = try usage().cpuMS - cpu
+            var times: [Double] = []
+            for _ in 0..<20 {
+                let t = DispatchTime.now().uptimeNanoseconds
+                XCTAssertFalse(index.search("gentry", limit: 10).isEmpty)
+                times.append(Double(DispatchTime.now().uptimeNanoseconds - t) / 1e6)
+            }
+            print("\(description): parse \(Double(parsed - start) / 1e6) ms, ready \(Double(ready - start) / 1e6) ms, "
+                  + "CPU \(indexingCPU) ms, search \(times.sorted()[10]) ms, footprint \(footprintMB()) MiB, peak \(try usage().peakMiB) MiB")
+        }
+        try measure("first project", first)
+        try measure("second project", second)
+        try measure("unchanged reload", first)
+        XCTAssertEqual(first.count, second.count)
     }
 }
