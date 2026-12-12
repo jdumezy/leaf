@@ -70,6 +70,9 @@ final class TextViewVimBuffer: VimBuffer {
         // A reload from disk replaces the text and clears the undo history: start over from there.
         step.observer = NotificationCenter.default.addObserver(forName: TextBuffer.didReplaceText, object: nil, queue: .main) { [weak step] note in
             guard let step, let buffer = note.object as? TextBuffer, buffer.storage === step.storage else { return }
+            // Clearing the history (removeAllActions) also turns registration back on: keep
+            // this insert's edits out of the history until it ends, as before the reload.
+            if step.manager.isUndoRegistrationEnabled { step.manager.disableUndoRegistration() }
             step.start = buffer.storage.immutableText
             step.prefix = buffer.storage.length
             step.suffix = buffer.storage.length
@@ -85,7 +88,9 @@ final class TextViewVimBuffer: VimBuffer {
         self.step = nil
         if let observer = step.observer { NotificationCenter.default.removeObserver(observer) }
         if let edits = step.edits { NotificationCenter.default.removeObserver(edits) }
-        step.manager.enableUndoRegistration()
+        // Only if still off: an undo manager whose history was cleared during the insert has
+        // registration on again, and enabling it once more raises an exception.
+        if !step.manager.isUndoRegistrationEnabled { step.manager.enableUndoRegistration() }
         textView?.breakUndoCoalescing()
         guard let storage = step.storage else { return }
         let prefix = step.prefix
