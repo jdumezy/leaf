@@ -26,7 +26,10 @@ final class TextBuffer {
     /// The file's encoding, kept on save (UTF-8 unless the file wasn't valid UTF-8).
     private(set) var encoding: String.Encoding
     var selectedRange = NSRange(location: 0, length: 0)
-    var scrollY: CGFloat = 0
+    /// Where the editor was scrolled: the first visible character and how far its line sits above
+    /// the top. A pixel offset alone lands elsewhere in a long file, whose unseen lines' heights
+    /// are only estimated.
+    var scrollAnchor: (character: Int, offset: CGFloat) = (0, 0)
     var markdownScrollY: Double = 0
     /// Bumped on every edit; used to debounce saves.
     private(set) var editGeneration = 0

@@ -104,7 +104,7 @@ struct EditorView: NSViewRepresentable {
                 // on its own undo manager, not on the one of the document coming in.
                 textView.vim?.finishEditing()
                 old.selectedRange = textView.selectedRange()
-                old.scrollY = textView.enclosingScrollView?.contentView.bounds.origin.y ?? 0
+                old.scrollAnchor = scrollAnchor(in: textView)
                 old.editorEdit = nil
                 old.lineLookup = nil
                 old.storage.removeLayoutManager(layoutManager)
@@ -148,7 +148,7 @@ struct EditorView: NSViewRepresentable {
                 // line-number ruler sits inside it), so forcing x = 0 slid the text under the gutter.
                 let clip = scrollView.contentView
                 var target = clip.bounds
-                target.origin.y = buffer.scrollY
+                target.origin.y = scrollY(for: buffer.scrollAnchor, in: textView)
                 target = clip.constrainBoundsRect(target)
                 clip.scroll(to: target.origin)
                 scrollView.reflectScrolledClipView(clip)
@@ -159,6 +159,28 @@ struct EditorView: NSViewRepresentable {
             completion?.hide()
             commands?.hide()
             DispatchQueue.main.async { [weak textView] in textView?.window?.makeFirstResponder(textView) }
+        }
+
+        /// The first character at the top of the editor and its line's distance above the top.
+        private func scrollAnchor(in textView: NSTextView) -> (character: Int, offset: CGFloat) {
+            guard let layoutManager = textView.layoutManager, let container = textView.textContainer,
+                  let clip = textView.enclosingScrollView?.contentView, textView.textStorage?.length ?? 0 > 0 else { return (0, 0) }
+            let top = clip.bounds.minY - textView.textContainerOrigin.y
+            let glyph = layoutManager.glyphIndex(for: NSPoint(x: 0, y: max(0, top)), in: container)
+            let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            return (layoutManager.characterIndexForGlyph(at: glyph), top - line.minY)
+        }
+
+        /// The scroll position that puts the anchor back where it was. Lays out only that region.
+        private func scrollY(for anchor: (character: Int, offset: CGFloat), in textView: NSTextView) -> CGFloat {
+            guard let layoutManager = textView.layoutManager, let length = textView.textStorage?.length, length > 0 else { return 0 }
+            let character = min(anchor.character, length - 1)
+            // AppKit sizes the text view for the region it scrolls to; scrolling by a pixel offset
+            // alone is clamped to the estimated height of a long file's unlaid-out text.
+            textView.scrollRangeToVisible(NSRange(location: character, length: 0))
+            let glyph = layoutManager.glyphIndexForCharacter(at: character)
+            let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            return line.minY + anchor.offset + textView.textContainerOrigin.y
         }
 
         func detach() {
@@ -349,8 +371,24 @@ struct EditorView: NSViewRepresentable {
                 checker.setLanguage(match)
             }
             checker.automaticallyIdentifiesLanguages = false
-            textView?.checkTextInDocument(nil)
+            // Re-check only when the checker's language really changed (another project's window
+            // came forward), only where checking is on, and only the text on screen: AppKit checks
+            // the rest as it scrolls into view. Checking the whole document froze the window for
+            // seconds on a 40 MB bibliography each time it became key.
+            guard checker.language() != shownSpellLanguage, let textView, textView.isContinuousSpellCheckingEnabled,
+                  let layoutManager = textView.layoutManager, let container = textView.textContainer else {
+                shownSpellLanguage = checker.language(); return
+            }
+            shownSpellLanguage = checker.language()
+            let glyphs = layoutManager.glyphRange(forBoundingRect: textView.visibleRect, in: container)
+            let visible = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+            if visible.length > 0 {
+                textView.checkText(in: visible, types: textView.enabledTextCheckingTypes, options: [:])
+            }
         }
+
+        /// The spell checker language this editor's text was last checked in.
+        private var shownSpellLanguage: String?
 
         // MARK: Vim / navigation
 
