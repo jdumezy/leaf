@@ -72,6 +72,57 @@ final class DiffMarker: NSButton {
     }
 }
 
+/// The removed lines as they were typeset: each line cut from the old page's own rendering
+/// and tinted, so maths, accents and fonts look exactly as in the PDF.
+private final class InkStack: NSView {
+    struct Line { let image: CGImage; let size: CGSize }
+    var lines: [Line] = [] { didSet { needsDisplay = true } }
+    var color: NSColor = .systemRed { didSet { needsDisplay = true } }
+    static let gap: CGFloat = 7
+    override var isFlipped: Bool { true }
+
+    static let preferredScale: CGFloat = 1.2
+    var widest: CGFloat { lines.map(\.size.width).max() ?? 0 }
+
+    /// Lines scaled to fit `width` (never above 1.2× the PDF size); total height.
+    func layout(width: CGFloat) -> CGFloat {
+        guard widest > 0 else { return 0 }
+        scale = min(Self.preferredScale, width / widest)
+        return height(first: lines.count)
+    }
+
+    /// Height of the first `n` lines, so a collapsed card never cuts a line in half.
+    func height(first n: Int) -> CGFloat {
+        lines.prefix(n).reduce(0) { $0 + $1.size.height * scale + Self.gap }
+    }
+    private var scale: CGFloat = 1
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        var y: CGFloat = 0
+        let waves = CGMutablePath()
+        for line in lines {
+            let rect = CGRect(x: 0, y: y, width: line.size.width * scale, height: line.size.height * scale)
+            if rect.intersects(dirtyRect) {
+                context.saveGState()
+                context.translateBy(x: 0, y: rect.maxY)
+                context.scaleBy(x: 1, y: -1)
+                let target = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
+                context.clip(to: target, mask: line.image)
+                context.setFillColor(color.cgColor)
+                context.fill(target)
+                context.restoreGState()
+            }
+            DiffStyle.wave(waves, x: 0, y: rect.maxY + 1.5, width: rect.width)
+            y = rect.maxY + Self.gap
+        }
+        context.addPath(waves)
+        context.setStrokeColor(color.cgColor)
+        context.setLineWidth(1)
+        context.strokePath()
+    }
+}
+
 /// A real NSTextView keeps copying and accessibility working, including expanded text.
 private final class RemovedText: NSTextView {
     override func draw(_ dirtyRect: NSRect) {
@@ -97,6 +148,11 @@ final class RemovalCard: NSView {
     private let link = NSButton()
     private let dismiss = NSButton()
     private let equation = NSImageView()
+    private let typeset = InkStack()
+    /// Width that shows the typeset lines at their preferred size (nil for plain text).
+    var preferredWidth: CGFloat? {
+        typeset.lines.isEmpty ? nil : ceil(typeset.widest * InkStack.preferredScale) + 28
+    }
     private let count: Int
     private var expanded = false
     private let resizeCard: () -> Void
@@ -107,7 +163,7 @@ final class RemovalCard: NSView {
     private var measuredSize = CGSize.zero
     override var isFlipped: Bool { true }
 
-    init(change: PDFTextDiff.Hunk, label: String, page: SourcePage, dark: Bool,
+    init(change: PDFTextDiff.Hunk, label: String, pages: [SourcePage], dark: Bool,
          resize: @escaping () -> Void, close: @escaping () -> Void, show: @escaping () -> Void) {
         count = change.wordCount
         resizeCard = resize
@@ -151,6 +207,30 @@ final class RemovalCard: NSView {
         scroll.autohidesScrollers = true
         addSubview(scroll)
         addSubview(equation)
+        typeset.setAccessibilityLabel(change.removed)
+        typeset.setAccessibilityRole(.staticText)
+        let page = pages[change.old.first?.page ?? 0]
+        if change.equation == nil {
+            // The old lines as typeset; the plain text stays as the fallback.
+            let spans = Array(change.old.prefix(60))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var lines: [InkStack.Line] = []
+                for span in spans where pages.indices.contains(span.page) {
+                    let glyphs = pages[span.page].text.glyphs
+                    let boxes = span.glyphs.filter { glyphs.indices.contains($0) }.map { glyphs[$0].rect }
+                    guard let line = Self.line(pages[span.page], region: span.rect, glyphs: boxes) else { return }
+                    lines.append(line)
+                }
+                guard !lines.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.typeset.lines = lines
+                    self.scroll.documentView = self.typeset
+                    self.measuredFor = nil
+                    self.resizeCard()
+                }
+            }
+        }
         if let region = change.equation {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let image = Self.ink(page, region: region) else { return }
@@ -192,6 +272,7 @@ final class RemovalCard: NSView {
             layer?.borderColor = NSColor(srgbRed: 0.45, green: 0.54, blue: 0.68, alpha: 0.52).cgColor
             title.textColor = dark ? .lightGray : NSColor(srgbRed: 0.25, green: 0.34, blue: 0.46, alpha: 1)
             text.textColor = DiffStyle.color(removed: true, dark: dark)
+            typeset.color = DiffStyle.color(removed: true, dark: dark)
             equation.contentTintColor = text.textColor
             needsDisplay = true
         }
@@ -205,6 +286,8 @@ final class RemovalCard: NSView {
         if let image {
             let w = min(inner, image.size.width)
             equation.frame = CGRect(x: (width - w) / 2, y: 34, width: w, height: 30)
+        } else if !typeset.lines.isEmpty {
+            full = ceil(typeset.layout(width: inner))
         } else {
             text.frame.size.width = inner
             if let manager = text.layoutManager, let container = text.textContainer {
@@ -213,11 +296,13 @@ final class RemovalCard: NSView {
                 full = ceil(manager.usedRect(for: container).height)
             }
         }
-        let body = expanded ? min(maxHeight - 70, full) : min(57, full)
+        let collapsed = typeset.lines.isEmpty ? 57 : ceil(typeset.height(first: 3))
+        let body = expanded ? min(maxHeight - 70, full) : min(collapsed, full)
         scroll.hasVerticalScroller = expanded && body < full
         scroll.frame = CGRect(x: 14, y: 32, width: inner, height: body)
         text.frame.size.height = full
-        expand.isHidden = full <= 57
+        typeset.frame = CGRect(x: 0, y: 0, width: inner, height: full)
+        expand.isHidden = full <= collapsed
         expand.title = expanded ? "Collapse" : "Expand \(count) words"
         for button in [expand, link, dismiss] {
             button.attributedTitle = NSAttributedString(string: button.title, attributes: [
@@ -241,6 +326,66 @@ final class RemovalCard: NSView {
             context.addPath(path)
             context.setStrokeColor((text.textColor ?? .systemRed).cgColor)
             context.strokePath()
+        }
+    }
+
+    /// One removed line of the old page as an ink mask (dark ink = opaque), at 3 px per point.
+    /// `region` is the line's removed words; ink of other lines or words outside it is cut off.
+    nonisolated private static func line(_ page: SourcePage, region: CGRect, glyphs: [CGRect]) -> InkStack.Line? {
+        let rect = region.insetBy(dx: -1, dy: -0.5)
+        let scale: CGFloat = 3
+        let width = Int(ceil(rect.width * scale)), height = Int(ceil(rect.height * scale))
+        guard page.pdf != nil, width > 0, height > 0, width < 4000, height < 1200,
+              let gray = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                   bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                   bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        gray.setFillColor(gray: 1, alpha: 1)
+        gray.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        gray.scaleBy(x: scale, y: scale)
+        gray.translateBy(x: -rect.minX, y: -rect.minY)
+        // Only the removed glyphs, and the middle of the line for rules (fraction bars):
+        // neither the neighbouring lines' ascenders and descenders nor the next word.
+        if !glyphs.isEmpty {
+            gray.addRects(glyphs.map { $0.insetBy(dx: -0.4, dy: -0.3) })
+            gray.addRect(CGRect(x: region.minX, y: region.minY + region.height * 0.3,
+                                width: region.width, height: region.height * 0.4))
+            gray.clip()
+        }
+        page.drawContent(in: gray)
+        guard let pixels = gray.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        // Invert: ink becomes the opaque part of the mask. Reject dense backgrounds.
+        var coverage = 0
+        for i in 0..<(width * height) {
+            pixels[i] = 255 - pixels[i]
+            if pixels[i] > 35 { coverage += 1 }
+        }
+        eraseEdgeSpecks(pixels, width: width, height: height)
+        guard coverage > 0, coverage < width * height * 3 / 5, let image = gray.makeImage() else { return nil }
+        return InkStack.Line(image: image, size: rect.size)
+    }
+
+    /// Ink within 1 pt of the top or bottom edge that stays within a quarter of the height is the
+    /// tip of a neighbouring line's letter (an ascender, a descender, an accent): erase it.
+    nonisolated private static func eraseEdgeSpecks(_ pixels: UnsafeMutablePointer<UInt8>, width: Int, height: Int) {
+        var seen = [Bool](repeating: false, count: width * height)
+        var stack: [Int] = [], component: [Int] = []
+        let band = min(3, height / 6) * width
+        for start in Array(0..<band) + Array((height * width - band)..<(height * width)) where pixels[start] > 35 && !seen[start] {
+            stack = [start]
+            component.removeAll(keepingCapacity: true)
+            seen[start] = true
+            var top = height, bottom = 0
+            while let i = stack.popLast() {
+                component.append(i)
+                let y = i / width, x = i % width
+                top = min(top, y); bottom = max(bottom, y)
+                for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                where nx >= 0 && nx < width && ny >= 0 && ny < height {
+                    let j = ny * width + nx
+                    if !seen[j], pixels[j] > 35 { seen[j] = true; stack.append(j) }
+                }
+            }
+            if bottom - top + 1 < height / 4 { for i in component { pixels[i] = 0 } }
         }
     }
 

@@ -116,8 +116,10 @@ final class PageLayer: StillLayer {
         selection.path = path
     }
 
-    /// Lighten dark ink on paper or darken light ink on a dark page. This preserves
-    /// antialiased glyph edges, without asking the PDF or display list to render again.
+    /// A light wash of the diff colour over the changed words, plus a straight underline
+    /// (new text) or a wavy one (old text). A translucent fill keeps the text readable on
+    /// any page: a blend mode recolouring the glyphs has nothing to blend with inside the
+    /// overlay, and drew solid blocks over the text.
     func setDiff(_ rects: [CGRect], removed: Bool, backing: CGFloat) {
         guard !rects.isEmpty else {
             diffInk.path = nil
@@ -125,8 +127,8 @@ final class PageLayer: StillLayer {
             return
         }
         let color = DiffStyle.color(removed: removed, dark: dark).cgColor
-        diffInk.fillColor = color
-        diffInk.compositingFilter = dark ? "darkenBlendMode" : "lightenBlendMode"
+        diffInk.fillColor = color.copy(alpha: dark ? 0.30 : 0.16)
+        diffInk.compositingFilter = nil
         diffInk.contentsScale = backing
         diffRule.contentsScale = backing
         diffRule.lineWidth = removed ? 1 : 0.85

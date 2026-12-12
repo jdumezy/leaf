@@ -198,8 +198,8 @@ extension VellumView {
         state.current = index
         onDiff?(result, index)
         let change = result.hunks[index]
-        guard let span = change.old.first, let page = state.baseline?.pages[span.page] else { return }
-        let card = RemovalCard(change: change, label: state.label, page: page, dark: dark,
+        guard let span = change.old.first, let baseline = state.baseline, baseline.pages.indices.contains(span.page) else { return }
+        let card = RemovalCard(change: change, label: state.label, pages: baseline.pages, dark: dark,
                                resize: { [weak self] in self?.positionRemoval() },
                                close: { [weak self] in self?.dismissRemoval() },
                                show: { [weak self] in
@@ -221,7 +221,8 @@ extension VellumView {
         guard let card = comparison.card, let n = comparison.current else { return }
         guard let button = comparison.buttons[n] else { dismissRemoval(); return }
         let equation = comparison.result?.hunks[n].equation != nil
-        let width = min(equation ? 248 : (readingMode ? 540 : 410), max(160, visibleSize.width - 32))
+        let base: CGFloat = equation ? 248 : (readingMode ? 540 : 410)
+        let width = min(max(base, card.preferredWidth ?? 0), max(160, visibleSize.width - 32))
         let size = card.measure(width: width, maxHeight: max(110, visibleSize.height * 0.6), dark: dark)
         let marker = button.frame
         let left = marker.midX < visibleSize.width / 2

@@ -213,9 +213,9 @@ private struct ProjectToolbar: ToolbarContent {
                 let reading = model.pdfReadingMode
                 Button { model.comparison.toggle() } label: {
                     Label("Compare with last commit", systemImage: model.comparison.enabled
-                          ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                          ? "plusminus.circle.fill" : "plusminus.circle")
                 }
-                .help("Compare with last commit")
+                .help("Compare with last commit: changes in blue, removals in red")
                 .accessibilityValue(model.comparison.enabled ? "On" : "Off")
                 Button { model.pdfReadingMode.toggle() } label: {
                     Label("Reading Mode", systemImage: reading ? "book.fill" : "book")
