@@ -76,3 +76,77 @@ final class TextBufferSaveTests: XCTestCase {
         XCTAssertFalse(buffer.isDirty)
     }
 }
+
+extension TextBufferSaveTests {
+    @MainActor func testStagedSavePreservesLinkEncodingAndPermissions() throws {
+        let target = try file("")
+        let text = String(repeating: "α", count: 1_000_000)
+        try text.write(to: target, atomically: true, encoding: .utf16)
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o640, .modificationDate: Date.distantPast], ofItemAtPath: target.path)
+        let link = dir.appendingPathComponent("linked.tex")
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        let buffer = try XCTUnwrap(TextBuffer(url: link))
+        type(buffer, "🍃", at: 0)
+        let done = expectation(description: "save")
+        buffer.autosave { written in
+            XCTAssertTrue(written)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), target.path)
+        let attributes = try fm.attributesOfItem(atPath: target.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o640)
+        XCTAssertGreaterThan(try XCTUnwrap(attributes[.modificationDate] as? Date), Date().addingTimeInterval(-60))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf16), "🍃" + text)
+        XCTAssertFalse(buffer.isDirty)
+    }
+
+    @MainActor func testStagedSaveCannotOverwriteLaterEditOrExplicitSave() throws {
+        let original = String(repeating: "a", count: 1_000_000)
+        let url = try file(original)
+        let buffer = try XCTUnwrap(TextBuffer(url: url))
+        type(buffer, "1", at: 0)
+        let done = expectation(description: "stale snapshot discarded")
+        buffer.autosave { written in
+            XCTAssertFalse(written)
+            done.fulfill()
+        }
+        type(buffer, "2", at: 0)
+        XCTAssertTrue(buffer.save())
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(try disk(url), "21" + original)
+        XCTAssertFalse(buffer.isDirty)
+    }
+
+    @MainActor func testExternalEditDuringStagedSaveRaisesConflict() throws {
+        let original = String(repeating: "a", count: 1_000_000)
+        let url = try file(original)
+        let buffer = try XCTUnwrap(TextBuffer(url: url))
+        type(buffer, "mine", at: 0)
+        let done = expectation(description: "disk was rechecked")
+        buffer.autosave { written in
+            XCTAssertFalse(written)
+            done.fulfill()
+        }
+        try "theirs".write(to: url, atomically: true, encoding: .utf8)
+        wait(for: [done], timeout: 10)
+        XCTAssertTrue(buffer.hasConflict)
+        XCTAssertEqual(try disk(url), "theirs")
+    }
+
+    @MainActor func testDeletingFileWhileSaveIsStagedDoesNotRecreateIt() throws {
+        let url = try file(String(repeating: "a", count: 1_000_000))
+        let buffer = try XCTUnwrap(TextBuffer(url: url))
+        type(buffer, "x", at: 0)
+        let done = expectation(description: "deleted")
+        buffer.autosave { written in
+            XCTAssertFalse(written)
+            done.fulfill()
+        }
+        try FileManager.default.removeItem(at: url)
+        wait(for: [done], timeout: 10)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertTrue(buffer.isDirty)
+    }
+}

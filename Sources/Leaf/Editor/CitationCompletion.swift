@@ -83,10 +83,8 @@ final class CitationCompletion {
     /// Call after each edit or caret move.
     func update() {
         guard let textView, let project, textView.selectedRange().length == 0 else { hide(); return }
-        let ns = textView.string as NSString
         let caret = textView.selectedRange().location
-        let lineStart = ns.lineRange(for: NSRange(location: caret, length: 0)).location
-        let before = ns.substring(with: NSRange(location: lineStart, length: caret - lineStart))
+        let before = textView.linePrefix(at: caret)
         guard let partial = Self.citationPartial(before: before) else { hide(); return }
         partialRange = NSRange(location: caret - (partial as NSString).length, length: (partial as NSString).length)
         if partial != model.query || !isVisible {

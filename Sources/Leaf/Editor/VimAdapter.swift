@@ -36,12 +36,18 @@ final class TextViewVimBuffer: VimBuffer {
     private final class Step {
         let manager: UndoManager
         weak var storage: NSTextStorage?
-        var start: String
+        var start: NSString
+        var prefix: Int
+        var suffix: Int
+        var edits: NSObjectProtocol?
         let selection: NSRange
         var observer: NSObjectProtocol?
         init(manager: UndoManager, storage: NSTextStorage, selection: NSRange) {
             self.manager = manager; self.storage = storage
-            self.start = storage.string; self.selection = selection
+            self.start = storage.immutableText
+            self.selection = selection
+            prefix = storage.length
+            suffix = storage.length
         }
     }
     private var depth = 0
@@ -52,10 +58,21 @@ final class TextViewVimBuffer: VimBuffer {
         guard depth == 1, let textView, let manager = textView.undoManager, let storage = textView.textStorage else { return }
         textView.breakUndoCoalescing()
         let step = Step(manager: manager, storage: storage, selection: textView.selectedRange())
+        // Edits can be disjoint or change length. The common prefix and suffix outside all
+        // edited ranges survive in both versions, with the suffix measured from the end.
+        step.edits = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification,
+                                                             object: storage, queue: nil) { [weak step] note in
+            guard let step, let storage = note.object as? NSTextStorage,
+                  storage.editedMask.contains(.editedCharacters) else { return }
+            step.prefix = min(step.prefix, storage.editedRange.location)
+            step.suffix = min(step.suffix, storage.length - NSMaxRange(storage.editedRange))
+        }
         // A reload from disk replaces the text and clears the undo history: start over from there.
         step.observer = NotificationCenter.default.addObserver(forName: TextBuffer.didReplaceText, object: nil, queue: .main) { [weak step] note in
             guard let step, let buffer = note.object as? TextBuffer, buffer.storage === step.storage else { return }
-            step.start = buffer.storage.string
+            step.start = buffer.storage.immutableText
+            step.prefix = buffer.storage.length
+            step.suffix = buffer.storage.length
         }
         manager.disableUndoRegistration()
         self.step = step
@@ -67,27 +84,20 @@ final class TextViewVimBuffer: VimBuffer {
         guard depth == 0, let step else { return }
         self.step = nil
         if let observer = step.observer { NotificationCenter.default.removeObserver(observer) }
+        if let edits = step.edits { NotificationCenter.default.removeObserver(edits) }
         step.manager.enableUndoRegistration()
         textView?.breakUndoCoalescing()
         guard let storage = step.storage else { return }
-        let end = storage.string
-        guard end != step.start else { return }
-        let (range, old) = Self.difference(from: step.start, to: end)
+        let prefix = step.prefix
+        guard prefix + step.suffix <= min(step.start.length, storage.length) else { return } // no character edits
+        let range = NSRange(location: prefix, length: storage.length - prefix - step.suffix)
+        let oldRange = NSRange(location: prefix, length: step.start.length - prefix - step.suffix)
+        let old = step.start.substring(with: oldRange)
+        if range.length == oldRange.length, storage.mutableString.compare(old, options: .literal, range: range) == .orderedSame {
+            return
+        }
         Self.register(manager: step.manager, storage: storage, textView: textView, range: range,
                       replacement: old, caret: step.selection.location)
-    }
-
-    /// The range in `new` that differs from `old`, and the text `old` had there.
-    private static func difference(from old: String, to new: String) -> (NSRange, String) {
-        let a = old as NSString, b = new as NSString
-        var prefix = 0
-        let maxPrefix = min(a.length, b.length)
-        while prefix < maxPrefix, a.character(at: prefix) == b.character(at: prefix) { prefix += 1 }
-        var suffix = 0
-        while suffix < a.length - prefix, suffix < b.length - prefix,
-              a.character(at: a.length - 1 - suffix) == b.character(at: b.length - 1 - suffix) { suffix += 1 }
-        let oldText = a.substring(with: NSRange(location: prefix, length: a.length - prefix - suffix))
-        return (NSRange(location: prefix, length: b.length - prefix - suffix), oldText)
     }
 
     /// Registers "replace `range` with `replacement`" as the undo, and its inverse as the redo.
@@ -95,7 +105,7 @@ final class TextViewVimBuffer: VimBuffer {
                                  range: NSRange, replacement: String, caret: Int) {
         manager.registerUndo(withTarget: storage) { [weak textView] storage in
             guard NSMaxRange(range) <= storage.length else { return }
-            let current = (storage.string as NSString).substring(with: range)
+            let current = storage.mutableString.substring(with: range)
             let newRange = NSRange(location: range.location, length: (replacement as NSString).length)
             manager.disableUndoRegistration()
             if let view = textView, view.textStorage === storage,

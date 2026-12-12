@@ -1,5 +1,10 @@
 import AppKit
 
+extension NSTextStorage {
+    /// TextKit can return a live NSString proxy even when accessed through the Swift string getter.
+    var immutableText: NSString { (string as NSString).copy() as! NSString }
+}
+
 /// An open text file: its storage (shared with the editor's layout manager), undo stack and save state.
 ///
 /// Saving never silently loses someone else's work: if the file changed on disk since it was last
@@ -70,12 +75,12 @@ final class TextBuffer {
 
     var isMarkdown: Bool { url.pathExtension.lowercased() == "md" }
 
-    private var markdownSave: DispatchWorkItem?
+    private var pendingSave: DispatchWorkItem?
 
     func scheduleMarkdownSave() {
-        markdownSave?.cancel()
-        let work = DispatchWorkItem { [weak self] in _ = self?.save() }
-        markdownSave = work
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.autosave { _ in } }
+        pendingSave = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
@@ -86,6 +91,30 @@ final class TextBuffer {
 
     /// The attached editor's line table: 1-based line of a UTF-16 offset, without scanning the text.
     var lineLookup: ((Int) -> Int)?
+
+    // Keep at most one expensive detached LaTeX index across windows. TextKit colours belong
+    // to the layout manager and must be repainted even when the index can be reused.
+    private static let detachedIndex: NSCache<NSUUID, Highlighter> = {
+        let cache = NSCache<NSUUID, Highlighter>()
+        cache.countLimit = 1
+        return cache
+    }()
+    private let indexKey = NSUUID()
+    private var indexedVersion: Int?
+
+    func parkIndex(_ index: Highlighter) {
+        guard storage.length >= 1_000_000, index.markdown == nil else { return }
+        indexedVersion = observer.version
+        Self.detachedIndex.setObject(index, forKey: indexKey)
+    }
+
+    func takeIndex() -> Highlighter? {
+        defer { Self.detachedIndex.removeObject(forKey: indexKey) }
+        guard !isMarkdown, indexedVersion == observer.version else { return nil }
+        return Self.detachedIndex.object(forKey: indexKey)
+    }
+
+    deinit { Self.detachedIndex.removeObject(forKey: indexKey) }
 
     var text: String { storage.string }
     var isDirty: Bool { observer.version != savedVersion }
@@ -114,6 +143,10 @@ final class TextBuffer {
     /// Writes the buffer to disk if it changed. Returns true when something was written.
     @discardableResult
     func save() -> Bool {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "synchronous save") }
+        pendingSave?.cancel()
+        pendingSave = nil
         guard !isClosed, !hasConflict else { return false }
         guard isDirty else { return false }
         var text = storage.string
@@ -132,15 +165,80 @@ final class TextBuffer {
         return write(text)
     }
 
-    private func write(_ text: String) -> Bool {
-        var data = text.data(using: encoding)
-        if data == nil {   // a character the old encoding can't hold: switch to UTF-8 rather than lose it
-            encoding = .utf8
-            data = text.data(using: .utf8)
+    func autosave(completion: @escaping (Bool) -> Void) {
+        guard !isClosed, !hasConflict, isDirty else { return completion(false) }
+        guard storage.length >= 1_000_000 else { return completion(save()) }
+
+        // TextKit stays on the main thread. Encode and stage an immutable snapshot on the
+        // destination volume, then accept it only if both the buffer and the disk still match.
+        let snapshot = storage.immutableText
+        let version = observer.version
+        let path = url
+        let target = path.resolvingSymlinksInPath()
+        let originalEncoding = encoding
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            let directory = Self.makeStagingDirectory(for: target)
+            let staged = directory?.appendingPathComponent("document")
+            let text = snapshot as String
+            var stagedEncoding: String.Encoding?
+            if let staged {
+                let (data, encoding) = Self.encode(text, preferred: originalEncoding)
+                if (try? data.write(to: staged)) != nil { stagedEncoding = encoding }
+            }
+            DispatchQueue.main.async {
+                let hitch = HitchLog.begin()
+                defer { HitchLog.end(hitch, "autosave commit") }
+                defer {
+                    if let directory { DispatchQueue.global(qos: .utility).async { try? fm.removeItem(at: directory) } }
+                }
+                guard !self.isClosed, !self.hasConflict, self.isDirty, self.observer.version == version,
+                      self.url == path, fm.fileExists(atPath: path.path) else { return completion(false) }
+                if let staged, let stagedEncoding, target == path.resolvingSymlinksInPath(), !self.diskMayHaveChanged {
+                    do {
+                        _ = try fm.replaceItemAt(target, withItemAt: staged)
+                        self.encoding = stagedEncoding
+                        self.diskText = text
+                        self.markSaved()
+                        return completion(true)
+                    } catch {
+                        // A volume can support atomic writes without supporting item replacement.
+                    }
+                }
+                // Recheck the disk and preserve the ordinary merge/conflict and write-error paths.
+                completion(self.save())
+            }
         }
-        guard let data else { return false }
+    }
+
+    /// Keep the temporary file private and on the target volume. When an external volume has
+    /// no local temporary directory, stage beside the target without creating missing parents.
+    private static func makeStagingDirectory(for target: URL) -> URL? {
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory
+        var fileInfo = stat(), tempInfo = stat()
+        guard stat(target.path, &fileInfo) == 0 else { return nil }
+        let sameVolume = stat(temp.path, &tempInfo) == 0 && fileInfo.st_dev == tempInfo.st_dev
+        let parent = sameVolume ? temp : target.deletingLastPathComponent()
+        let dir = parent.appendingPathComponent(".leaf-autosave-" + UUID().uuidString)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            return dir
+        } catch {
+            return nil
+        }
+    }
+
+    private static func encode(_ text: String, preferred: String.Encoding) -> (Data, String.Encoding) {
+        if let data = text.data(using: preferred) { return (data, preferred) }
+        return (Data(text.utf8), .utf8)
+    }
+
+    private func write(_ text: String) -> Bool {
+        let (data, usedEncoding) = Self.encode(text, preferred: encoding)
         do {
             try data.write(to: url.resolvingSymlinksInPath(), options: .atomic)
+            encoding = usedEncoding
             diskText = text
             markSaved()
             return true

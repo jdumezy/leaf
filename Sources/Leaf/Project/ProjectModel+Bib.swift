@@ -36,6 +36,8 @@ extension ProjectModel {
     }
 
     func reindexBibliographies() {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "bibliography discovery") }
         let all = tree.allFiles.filter { $0.url.pathExtension.lowercased() == "bib" }.map(\.url)
         let bibs = Self.bibliographiesInUse(all, referenced: referencedBibliographies())
         let known = Set(indexedBibDates.keys)

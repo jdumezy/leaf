@@ -117,6 +117,11 @@ final class Highlighter {
         static let verbatim = dynamic(light: 0x7A5A44, dark: 0xC9A88E)       // muted clay
     }
 
+    func repaintAll() {
+        damage = IndexSet(integersIn: 0..<units.count)
+        onDamage?()
+    }
+
     /// Rebuilds the tokens, line table and colours of the whole text: after switching storage or a
     /// replacement from outside. Edits made in the editor arrive through `edited` instead.
     func update(layoutManager: NSLayoutManager, text: NSString, full: Bool) {
@@ -161,7 +166,8 @@ final class Highlighter {
 
         // Tokens: rescan from a checkpoint well before the edit until the scan meets one of the
         // earlier checkpoints after it, then splice.
-        let restart = checkpoints.last(where: { $0 + Self.restartMargin <= location }) ?? 0
+        let mark = Self.firstIndex(in: checkpoints, after: location - Self.restartMargin)
+        let restart = mark > 0 ? checkpoints[mark - 1] : 0
         let firstStop = Self.firstIndex(in: checkpoints, atOrAfter: oldEnd)
         let stops = checkpoints[firstStop...].map { UInt32(clamping: $0 + delta) }
         let window = Core.tokenize(units, from: restart, minEnd: NSMaxRange(range), stops: stops, spacing: Self.checkpointSpacing,
@@ -171,14 +177,17 @@ final class Highlighter {
 
         let keepBefore = Self.firstTokenIndex(in: tokens, atOrAfter: restart)
         let keepAfter = synced ? Self.firstTokenIndex(in: tokens, atOrAfter: oldSync) : tokens.count
-        var tail = Array(tokens[keepAfter...])
-        if delta != 0 { for i in tail.indices { tail[i].range.location += delta } }
-        tokens.replaceSubrange(keepBefore..<tokens.count, with: window.tokens + tail)
+        if delta != 0 {
+            for i in keepAfter..<tokens.count { tokens[i].range.location += delta }
+        }
+        tokens.replaceSubrange(keepBefore..<keepAfter, with: window.tokens)
 
         let markBefore = Self.firstIndex(in: checkpoints, after: restart)
         let markAfter = synced ? Self.firstIndex(in: checkpoints, atOrAfter: oldSync) : checkpoints.count
-        let markTail = checkpoints[markAfter...].map { $0 + delta }
-        checkpoints.replaceSubrange(markBefore..<checkpoints.count, with: window.checkpoints + markTail)
+        if delta != 0 {
+            for i in markAfter..<checkpoints.count { checkpoints[i] += delta }
+        }
+        checkpoints.replaceSubrange(markBefore..<markAfter, with: window.checkpoints)
 
         damage.insert(integersIn: restart..<max(restart, window.end))
     }
@@ -195,7 +204,8 @@ final class Highlighter {
 
     /// Math region around a caret, scanning only from the nearest checkpoint before it.
     func mathRegion(at offset: Int) -> (range: NSRange, display: Bool)? {
-        let start = checkpoints.last(where: { $0 < offset }) ?? 0
+        let mark = Self.firstIndex(in: checkpoints, atOrAfter: offset)
+        let start = mark > 0 ? checkpoints[mark - 1] : 0
         return Core.mathRegion(units, from: start, at: offset)
     }
 

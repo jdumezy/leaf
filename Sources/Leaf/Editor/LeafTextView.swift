@@ -4,7 +4,16 @@ import LeafVim
 /// The source editor: a TextKit 1 NSTextView (fast, mature, native undo/find/spelling) with
 /// syntax colouring, error lines, inline error messages, Vim and completion key routing.
 final class LeafTextView: NSTextView {
-    let highlighter = Highlighter()
+    var highlighter = Highlighter() {
+        didSet { observeDamage() }
+    }
+
+    private func observeDamage() {
+        highlighter.onDamage = { [weak self] in
+            guard let self else { return }
+            self.setNeedsDisplay(self.visibleRect)
+        }
+    }
     /// Gutter markers per 0-based line.
     var lineMarkers: [Int: Diagnostic.Severity] = [:]
     /// Inline error messages per 0-based line.
@@ -30,10 +39,7 @@ final class LeafTextView: NSTextView {
         layoutManager.addTextContainer(container)
 
         let textView = LeafTextView(frame: .zero, textContainer: container)
-        textView.highlighter.onDamage = { [weak textView] in
-            guard let textView else { return }
-            textView.setNeedsDisplay(textView.visibleRect)
-        }
+        textView.observeDamage()
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
@@ -91,6 +97,8 @@ final class LeafTextView: NSTextView {
     // MARK: Keys
 
     override func keyDown(with event: NSEvent) {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "editor keyDown") }
         if let popupKeyHandler, popupKeyHandler(event) { return }
         // ⌘-shortcuts are the menu's, never Vim commands (⌘S must not reach Vim as `s`).
         if vimEnabled, let vim, !event.modifierFlags.contains(.command), vim.handle(VimKey(event: event)) {
@@ -128,6 +136,12 @@ final class LeafTextView: NSTextView {
         return isUndo ? manager.canUndo : manager.canRedo
     }
 
+    func linePrefix(at caret: Int) -> String {
+        let ns = string as NSString
+        let start = ns.lineRange(for: NSRange(location: caret, length: 0)).location
+        return ns.substring(with: NSRange(location: start, length: caret - start))
+    }
+
     func refreshGutter() {
         enclosingScrollView?.verticalRulerView?.needsDisplay = true
     }
@@ -158,6 +172,8 @@ final class LeafTextView: NSTextView {
 
     /// Inline error messages at the end of their line, like Xcode / Overleaf.
     override func draw(_ dirtyRect: NSRect) {
+        let hitch = HitchLog.begin()
+        defer { HitchLog.end(hitch, "editor draw") }
         if highlighter.needsPaint, let layoutManager, let textContainer {
             let origin = textContainerOrigin
             let rect = dirtyRect.intersection(visibleRect).offsetBy(dx: -origin.x, dy: -origin.y)

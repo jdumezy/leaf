@@ -11,6 +11,7 @@ struct EditorView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let (scrollView, textView) = LeafTextView.make()
         let coordinator = context.coordinator
+        coordinator.preview = EquationPreview()
         coordinator.textView = textView
         textView.delegate = coordinator
         coordinator.completion = CitationCompletion(textView: textView, project: model)
@@ -48,6 +49,7 @@ struct EditorView: NSViewRepresentable {
         }
         coordinator.applyDiagnostics(compile: buffer.isMarkdown ? [] : model.compileDiagnostics(for: buffer.url),
                                      lint: buffer.isMarkdown ? [] : model.visibleLintDiagnostics)
+        coordinator.refreshPreviewMacros(model.macros)
         coordinator.setLanguage(model.settings.language)
         if let request = model.revealRequest, request.file == buffer.url.standardizedFileURL,
            coordinator.lastReveal != request.id {
@@ -77,7 +79,7 @@ struct EditorView: NSViewRepresentable {
         var commands: CommandCompletion?
         var vimBuffer: TextViewVimBuffer?
         var lastReveal: UUID?
-        private let preview = EquationPreview()
+        fileprivate var preview: EquationPreview?
         private var compileSignature = ""
         private var lintSignature = ""
         private var language: DocumentLanguage?
@@ -94,6 +96,8 @@ struct EditorView: NSViewRepresentable {
         // MARK: Buffer switching
 
         func attach(_ buffer: TextBuffer) {
+            let hitch = HitchLog.begin()
+            defer { HitchLog.end(hitch, "editor attach") }
             guard let textView, let layoutManager = textView.layoutManager else { return }
             if let old = self.buffer {
                 // Leave insert/visual mode on the old document first: its undo group must close
@@ -104,13 +108,16 @@ struct EditorView: NSViewRepresentable {
                 old.editorEdit = nil
                 old.lineLookup = nil
                 old.storage.removeLayoutManager(layoutManager)
+                old.parkIndex(textView.highlighter)
             }
             self.buffer = buffer
             // Spelling marks in a bibliography are only names and keys, and checking a 40 MB file
             // makes AppKit copy large stretches of it.
             let spellCheck = buffer.url.pathExtension.lowercased() != "bib" && buffer.storage.length < 4_000_000
             if textView.isContinuousSpellCheckingEnabled != spellCheck { textView.isContinuousSpellCheckingEnabled = spellCheck }
-            let highlighter = textView.highlighter
+            let cached = buffer.takeIndex()
+            let highlighter = cached ?? Highlighter()
+            textView.highlighter = highlighter
             highlighter.markdown = buffer.isMarkdown ? MarkdownHighlight() : nil
             buffer.editorEdit = { [weak highlighter] text, range, delta in
                 highlighter?.edited(text, range: range, delta: delta)
@@ -127,7 +134,11 @@ struct EditorView: NSViewRepresentable {
             buffer.storage.endEditing()
             buffer.storage.addLayoutManager(layoutManager)
             layoutManager.setTemporaryAttributes([:], forCharacterRange: full)
-            textView.highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: true)
+            if cached != nil {
+                highlighter.repaintAll()
+            } else {
+                highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: true)
+            }
             compileSignature = ""
             lintSignature = ""
             let selection = NSRange(location: min(buffer.selectedRange.location, buffer.storage.length), length: 0)
@@ -143,7 +154,8 @@ struct EditorView: NSViewRepresentable {
                 scrollView.reflectScrolledClipView(clip)
             }
             textView.refreshGutter()
-            preview.hide()
+            shownMacros = nil
+            preview?.hide()
             completion?.hide()
             commands?.hide()
             DispatchQueue.main.async { [weak textView] in textView?.window?.makeFirstResponder(textView) }
@@ -151,7 +163,8 @@ struct EditorView: NSViewRepresentable {
 
         func detach() {
             textView?.vim?.finishEditing()
-            preview.hide()
+            shownMacros = nil
+            preview?.hide()
             completion?.hide()
             commands?.hide()
             if let textView, let layoutManager = textView.layoutManager, let buffer {
@@ -159,6 +172,9 @@ struct EditorView: NSViewRepresentable {
                 buffer.editorEdit = nil
                 buffer.lineLookup = nil
                 buffer.storage.removeLayoutManager(layoutManager)
+                buffer.parkIndex(textView.highlighter)
+                textView.highlighter = Highlighter()
+                self.buffer = nil
             }
         }
 
@@ -167,6 +183,8 @@ struct EditorView: NSViewRepresentable {
         func undoManager(for view: NSTextView) -> UndoManager? { buffer?.undoManager }
 
         func textDidChange(_ notification: Notification) {
+            let hitch = HitchLog.begin()
+            defer { HitchLog.end(hitch, "editor text change") }
             guard let textView, let buffer else { return }
             buffer.noteEdit()
             updateCaretPosition()   // the selection changed before the line table was updated
@@ -204,6 +222,8 @@ struct EditorView: NSViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
+            let hitch = HitchLog.begin()
+            defer { HitchLog.end(hitch, "editor selection") }
             guard let textView, let buffer else { return }
             let selection = textView.selectedRange()
             buffer.selectedRange = selection
@@ -242,7 +262,8 @@ struct EditorView: NSViewRepresentable {
                 return true
             }
             if selector == #selector(NSResponder.cancelOperation(_:)) {
-                preview.hide()
+                shownMacros = nil
+                preview?.hide()
                 completion?.hide()
                 return true
             }
@@ -251,16 +272,23 @@ struct EditorView: NSViewRepresentable {
 
         // MARK: Equation preview
 
+        private var shownMacros: [String: String]?
+
+        func refreshPreviewMacros(_ macros: [String: String]) {
+            if let shownMacros, shownMacros != macros { updatePreview() }
+        }
+
         private func updatePreview() {
+            shownMacros = nil
             guard let textView, textView.highlighter.markdown == nil, let window = textView.window, textView.selectedRange().length == 0,
-                  completion?.isVisible != true else { preview.hide(); return }
+                  completion?.isVisible != true else { preview?.hide(); return }
             let caret = textView.selectedRange().location
             guard let region = textView.highlighter.mathRegion(at: caret), region.range.length > 0 else {
-                preview.hide(); return
+                preview?.hide(); return
             }
             let ns = textView.string as NSString
             let (tex, display) = MathSource.katexSource(text: ns, content: region.range, display: region.display)
-            guard !tex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { preview.hide(); return }
+            guard !tex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { preview?.hide(); return }
             // Anchor below the last line of the region.
             let endLine = textView.highlighter.lineRange(textView.highlighter.line(at: NSMaxRange(region.range)))
             let startLine = textView.highlighter.lineRange(textView.highlighter.line(at: region.range.location))
@@ -269,7 +297,8 @@ struct EditorView: NSViewRepresentable {
             let caretRect = textView.firstRect(forCharacterRange: NSRange(location: caret, length: 0), actualRange: nil)
             let anchor = NSRect(x: display ? first.minX + 24 : caretRect.minX - 20, y: last.minY,
                                 width: 1, height: max(first.maxY - last.minY, last.height))
-            preview.show(tex: tex, display: display, macros: model.macros, anchorInScreen: anchor, in: window)
+            shownMacros = model.macros
+            preview?.show(tex: tex, display: display, macros: model.macros, anchorInScreen: anchor, in: window)
         }
 
         // MARK: Diagnostics
