@@ -3,10 +3,21 @@ import QuartzCore
 
 /// Measures the active portion of a main run-loop turn, including layout and drawing observers.
 final class HitchLog {
-    static let active: HitchLog? = ProcessInfo.processInfo.environment["LEAF_HITCH_LOG"] == "1"
-        ? HitchLog { elapsed, label, work in
-            NSLog("Leaf hitch %.1f ms. Longest measured work: %@ (%.1f ms).", elapsed * 1000, label, work * 1000)
-        } : nil
+    /// On by default for now: each main-thread turn of 16 ms or more is appended to
+    /// ~/Library/Logs/Leaf/hitches.log (written off the main thread, kept under 1 MB).
+    /// LEAF_HITCH_LOG=0 turns it off; LEAF_HITCH_LOG=1 also prints to the terminal.
+    static let active: HitchLog? = {
+        let setting = ProcessInfo.processInfo.environment["LEAF_HITCH_LOG"]
+        // Not in unit tests (they measure with their own HitchLog), nor when turned off.
+        guard setting != "0", NSClassFromString("XCTestCase") == nil else { return nil }
+        let file = HitchFile()
+        let echo = setting == "1"
+        return HitchLog { elapsed, label, work in
+            let line = String(format: "hitch %.1f ms. Longest measured work: %@ (%.1f ms).", elapsed * 1000, label, work * 1000)
+            if echo { NSLog("Leaf %@", line) }
+            file?.append(line)
+        }
+    }()
 
     private let report: (TimeInterval, String, TimeInterval) -> Void
     private var observers: [CFRunLoopObserver] = []
@@ -54,5 +65,47 @@ final class HitchLog {
         guard started != nil, duration > longest else { return }
         self.label = label
         longest = duration
+    }
+}
+
+/// The hitch log file. Appends happen on a background queue; at launch a log over 1 MB is
+/// moved to hitches.old.log (replacing the previous one).
+final class HitchFile {
+    let url: URL
+    private let queue = DispatchQueue(label: "Leaf.hitch-log", qos: .utility)
+    private var handle: FileHandle?
+    private let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+
+    init?() {
+        let manager = FileManager.default
+        guard let logs = manager.urls(for: .libraryDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Logs/Leaf", isDirectory: true) else { return nil }
+        url = logs.appendingPathComponent("hitches.log")
+        do {
+            try manager.createDirectory(at: logs, withIntermediateDirectories: true)
+            if let size = (try? manager.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 1_000_000 {
+                let old = logs.appendingPathComponent("hitches.old.log")
+                try? manager.removeItem(at: old)
+                try manager.moveItem(at: url, to: old)
+            }
+            if !manager.fileExists(atPath: url.path) { manager.createFile(atPath: url.path, contents: nil) }
+            handle = try FileHandle(forWritingTo: url)
+            try handle?.seekToEnd()
+        } catch { return nil }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        append("Leaf \(version) started (pid \(ProcessInfo.processInfo.processIdentifier))")
+    }
+
+    func append(_ line: String) {
+        let date = Date()
+        queue.async { [self] in
+            guard let data = "\(stamp.string(from: date)) \(line)\n".data(using: .utf8) else { return }
+            try? handle?.write(contentsOf: data)
+        }
     }
 }
