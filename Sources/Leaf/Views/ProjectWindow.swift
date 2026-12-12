@@ -120,7 +120,7 @@ private struct ProjectContent: View {
             EditorArea(model: model)
                 .toolbar { ProjectToolbar(model: model) }
         }
-        .navigationTitle(model.root.lastPathComponent)
+        .navigationTitle(ProjectLibrary.shared.displayName(of: model.root))
         .inspector(isPresented: $model.showIssues) {
             IssuesView(model: model)
                 .inspectorColumnWidth(min: 280, ideal: 340, max: 560)

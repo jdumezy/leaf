@@ -11,6 +11,8 @@ struct WelcomeView: View {
     @State private var renamingGroup: String?
     @State private var groupName = ""
     @State private var trashTarget: URL?
+    @State private var renamingProject: URL?
+    @State private var projectName = ""
     @State private var dropTarget: String?
 
     enum SidebarItem: Hashable {
@@ -119,6 +121,18 @@ struct WelcomeView: View {
             .keyboardShortcut(.defaultAction)
             Button("Cancel", role: .cancel) { renamingGroup = nil }
         }
+        .alert("Rename Project",
+               isPresented: Binding(get: { renamingProject != nil }, set: { if !$0 { renamingProject = nil } })) {
+            TextField("Name", text: $projectName)
+            Button("Rename") {
+                if let url = renamingProject { library.rename(url, to: projectName) }
+                renamingProject = nil
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) { renamingProject = nil }
+        } message: {
+            Text("The name is shown in Leaf; the folder on disk keeps its name. Leave it empty to show the folder name.")
+        }
         .confirmationDialog("Move “\(trashTarget?.lastPathComponent ?? "")” to the Trash?",
                             isPresented: Binding(get: { trashTarget != nil }, set: { if !$0 { trashTarget = nil } })) {
             Button("Move to Trash", role: .destructive) {
@@ -176,6 +190,7 @@ struct WelcomeView: View {
                     .draggable(project.url)
                     .contextMenu {
                         Button("Open") { ProjectOpener.shared.open(project.url) }
+                        Button("Rename…") { projectName = project.name; renamingProject = project.url }
                         Menu("Move to Group") {
                             Button("None") { library.move(project.url, to: nil) }
                             if !library.groups.isEmpty { Divider() }
@@ -213,7 +228,8 @@ private struct ProjectRow: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                Text(project.url.deletingLastPathComponent().path.abbreviatingHome)
+                // A renamed project shows its folder too, so it can still be found on disk.
+                Text((project.customName == nil ? project.url.deletingLastPathComponent() : project.url).path.abbreviatingHome)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

@@ -13,14 +13,17 @@ final class ProjectLibrary {
         var modified: Date
         /// The document's \title, as plain text, when one is found.
         var title: String?
+        /// A name given in Leaf (Rename…); the folder on disk keeps its own name.
+        var customName: String?
         var id: URL { url }
-        var name: String { url.lastPathComponent }
+        var name: String { customName ?? url.lastPathComponent }
     }
 
     /// Where new projects are created. Nil until the user picks one.
     private(set) var folder: URL?
     private(set) var groups: [String] = []
     private(set) var membership: [String: String] = [:]   // project path → group
+    private(set) var displayNames: [String: String] = [:] // project path → name given in Leaf
     private(set) var projects: [Project] = []
 
     private let defaults = UserDefaults.standard
@@ -31,6 +34,7 @@ final class ProjectLibrary {
                 .appendingPathComponent("Documents/Leaf", isDirectory: true)   // created with the first project
         groups = defaults.stringArray(forKey: "projectGroups") ?? []
         membership = defaults.dictionary(forKey: "projectGroupMembership") as? [String: String] ?? [:]
+        displayNames = defaults.dictionary(forKey: "projectDisplayNames") as? [String: String] ?? [:]
         refresh()
         // `leaf add` (another process) changed the list: pick it up while Leaf is open.
         DistributedNotificationCenter.default().addObserver(forName: Self.changedNotification, object: nil, queue: .main) { [weak self] _ in
@@ -43,6 +47,7 @@ final class ProjectLibrary {
     private func reloadFromPreferences() {
         groups = defaults.stringArray(forKey: "projectGroups") ?? []
         membership = defaults.dictionary(forKey: "projectGroupMembership") as? [String: String] ?? [:]
+        displayNames = defaults.dictionary(forKey: "projectDisplayNames") as? [String: String] ?? [:]
         refresh()
     }
 
@@ -99,12 +104,30 @@ final class ProjectLibrary {
         }
         projects = urls
             .filter { fm.fileExists(atPath: $0.path) }
-            .map { Project(url: $0, modified: Self.newestTeX(in: $0) ?? .distantPast, title: Self.documentTitle(in: $0)) }
+            .map { Project(url: $0, modified: Self.newestTeX(in: $0) ?? .distantPast, title: Self.documentTitle(in: $0),
+                           customName: displayNames[$0.path]) }
             .sorted { $0.modified > $1.modified }
-        // Forget groups of projects that are gone.
+        // Forget groups and names of projects that are gone.
         let known = Set(projects.map(\.url.path))
         let pruned = membership.filter { known.contains($0.key) }
         if pruned.count != membership.count { membership = pruned; saveGroups() }
+        let prunedNames = displayNames.filter { known.contains($0.key) }
+        if prunedNames.count != displayNames.count { displayNames = prunedNames; defaults.set(displayNames, forKey: "projectDisplayNames") }
+    }
+
+    /// The name shown for a project: the one given in Leaf, else its folder's.
+    func displayName(of url: URL) -> String {
+        displayNames[url.standardizedFileURL.path] ?? url.standardizedFileURL.lastPathComponent
+    }
+
+    /// Renames a project in Leaf only (the folder is untouched). An empty name, or the folder's
+    /// own name, goes back to showing the folder name.
+    func rename(_ url: URL, to name: String) {
+        let path = url.standardizedFileURL.path
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        displayNames[path] = trimmed.isEmpty || trimmed == url.standardizedFileURL.lastPathComponent ? nil : trimmed
+        defaults.set(displayNames, forKey: "projectDisplayNames")
+        if let i = projects.firstIndex(where: { $0.url.path == path }) { projects[i].customName = displayNames[path] }
     }
 
     /// The \title of the project's root document (main.tex first, else any top-level .tex with
@@ -201,6 +224,8 @@ final class ProjectLibrary {
         RecentProjects.remove(url)
         membership[path] = nil
         saveGroups()
+        displayNames[path] = nil
+        defaults.set(displayNames, forKey: "projectDisplayNames")
         refresh()
     }
 
