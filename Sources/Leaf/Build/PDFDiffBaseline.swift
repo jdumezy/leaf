@@ -55,7 +55,11 @@ struct GitSnapshot: Equatable {
         guard [40, 64].contains(commit.count), commit.allSatisfy(\.isHexDigit) else {
             throw ComparisonError("Could not resolve the commit")
         }
-        let path = BaselineBuild.realPath(main.standardizedFileURL)
+        // Resolve the folder only: the file's own name is what the commit holds (links in
+        // the snapshot are checked when it is exported).
+        let file = main.standardizedFileURL
+        let path = (BaselineBuild.realPath(file.deletingLastPathComponent()) as NSString)
+            .appendingPathComponent(file.lastPathComponent)
         guard path.hasPrefix(root.path + "/") else { throw ComparisonError("Main file is outside the repository") }
         let relative = String(path.dropFirst(root.path.count + 1))
         guard BaselineKey.valid(relative), !main.lastPathComponent.hasPrefix("-") else {
@@ -236,8 +240,13 @@ final class BaselineBuild: @unchecked Sendable {
       (literal "/dev/null") (literal "/dev/tty"))
     """
 
+    /// For a path that doesn't exist (yet), its nearest existing folder is resolved.
     static func realPath(_ url: URL) -> String {
-        guard let resolved = realpath(url.path, nil) else { return url.path }
+        guard let resolved = realpath(url.path, nil) else {
+            let parent = url.deletingLastPathComponent()
+            guard parent.path != url.path, url.path != "/" else { return url.path }
+            return (realPath(parent) as NSString).appendingPathComponent(url.lastPathComponent)
+        }
         defer { free(resolved) }
         return String(cString: resolved)
     }
