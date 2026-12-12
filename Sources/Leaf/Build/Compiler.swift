@@ -36,8 +36,8 @@ final class Compiler {
     var mainFile: URL?
     var engine: TeXEngine = .lualatex
 
-    private(set) var state: State = .idle { didSet { activityChanged?() } }
-    var activityChanged: (() -> Void)?
+    private(set) var state: State = .idle
+    var comparisonRun: (() -> Bool)?
     private(set) var diagnostics: [Diagnostic] = []
     private(set) var log = ""
     private(set) var toolOutput = ""
@@ -144,6 +144,7 @@ final class Compiler {
     /// `automatic` marks recompiles triggered by typing: if one ends in errors, the last good PDF
     /// stays on screen instead of flashing a broken one (a manual Run always shows what was produced).
     func run(clean: Bool, automatic: Bool = false) {
+        if comparisonRun?() == true { return }
         let hitch = HitchLog.begin()
         defer { HitchLog.end(hitch, "compile kickoff") }
         currentIsAutomatic = automatic

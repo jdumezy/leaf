@@ -45,8 +45,6 @@ final class ProjectRegistry {
         models[key]?.idleCompileWork?.cancel()
         models[key]?.stopLivePreview()
         models[key]?.comparison.close()
-        models[key]?.compiler.activityChanged = nil
-        models[key]?.live.activityChanged = nil
         models[key] = nil
     }
 
@@ -358,9 +356,6 @@ struct ProjectSettingsView: View {
                     Text(node.url.path.replacingOccurrences(of: model.root.path + "/", with: "")).tag(Optional(node.url))
                 }
             }
-            @Bindable var comparison = model.comparison
-            Toggle("Prebuild PDF comparisons", isOn: $comparison.prebuild)
-                .help("After the first comparison, build committed PDFs while Leaf is idle.")
             Toggle("Live preview (recompile while typing)", isOn: $model.settings.liveCompile)
         }
         .formStyle(.grouped)

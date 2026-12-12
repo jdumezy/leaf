@@ -1,6 +1,19 @@
 import Foundation
 
 extension ProjectModel {
+    var syncPDF: URL? { comparison.displayedBuild == nil ? compiler.pdfURL : displayedPDF?.url }
+
+    func syncInput(_ file: URL) -> URL {
+        guard let stage = comparison.displayedBuild?.source.standardizedFileURL, file.path.hasPrefix(root.standardizedFileURL.path + "/") else { return file }
+        return stage.appendingPathComponent(String(file.path.dropFirst(root.standardizedFileURL.path.count + 1)))
+    }
+
+    private func originalFile(_ file: URL) -> URL {
+        guard let stage = comparison.displayedBuild?.source.standardizedFileURL,
+              file.path.hasPrefix(stage.path + "/") else { return file }
+        return root.appendingPathComponent(String(file.path.dropFirst(stage.path.count + 1))).standardizedFileURL
+    }
+
     /// Show the editor's caret position in the PDF (⇧⌘J).
     func syncToPDF() {
         guard let buffer = currentBuffer else { return }
@@ -9,12 +22,12 @@ extension ProjectModel {
             markdownSync = RevealRequest(file: buffer.url, line: caretLine)
             return
         }
-        guard let pdf = compiler.pdfURL else { return }
+        guard let pdf = syncPDF else { return }
         let ns = buffer.text as NSString
         let caret = min(buffer.selectedRange.location, ns.length)
         let line = ns.substring(to: caret).components(separatedBy: "\n").count - 1
         let lineStart = ns.lineRange(for: NSRange(location: caret, length: 0)).location
-        let file = buffer.url
+        let file = syncInput(buffer.url)
         if layout == .tex { layout = .split }
         DispatchQueue.global(qos: .userInitiated).async {
             let target = SyncTeX.forward(pdf: pdf, file: file, line: line, column: caret - lineStart)
@@ -24,7 +37,7 @@ extension ProjectModel {
 
     /// Adds `% COMMENT: …` above the source line of the text selected in the PDF.
     func addComment(_ note: String, at anchor: PDFTextAnchor) {
-        guard let pdf = compiler.pdfURL else { return }
+        guard let pdf = syncPDF else { return }
         let note = note.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
         guard !note.isEmpty else { return }
         let quote = Self.commentQuote(anchor.text)
@@ -37,7 +50,7 @@ extension ProjectModel {
                     return
                 }
                 if self.layout == .pdf { self.layout = .split }
-                self.reveal(file: file, line: sourceLine, insertAbove: line)
+                self.reveal(file: self.originalFile(file), line: sourceLine, insertAbove: line)
             }
         }
     }
@@ -130,13 +143,13 @@ extension ProjectModel {
     }
 
     func syncFromPDF(page: Int, x: Double, y: Double, word: String? = nil) {
-        guard let pdf = compiler.pdfURL else { return }
+        guard let pdf = syncPDF else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = SyncTeX.backward(pdf: pdf, page: page, x: x, y: y)
             DispatchQueue.main.async {
                 guard let (file, line) = result else { return }
                 if self.layout == .pdf { self.layout = .split }
-                self.jump(to: file, line: line, word: word)
+                self.jump(to: self.originalFile(file), line: line, word: word)
             }
         }
     }

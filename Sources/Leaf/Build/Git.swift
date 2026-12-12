@@ -75,6 +75,7 @@ final class GitService {
         p.arguments = args
         p.currentDirectoryURL = dir
         p.environment = Toolchain.environment
+        p.environment?["GIT_NO_LAZY_FETCH"] = "1"
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe

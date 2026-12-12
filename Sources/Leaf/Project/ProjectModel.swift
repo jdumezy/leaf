@@ -144,14 +144,7 @@ final class ProjectModel {
     var displayedPDF: DisplayedPDF?
     var displayCounter = 0
     var lastShownBuild = -1
-    var idleCompileWork: DispatchWorkItem? { didSet { updateBuildActivity() } }
-    @ObservationIgnored private var savingEdits = false { didSet { updateBuildActivity() } }
-
-    func updateBuildActivity() {
-        let busy = compiler.state == .running || idleCompileWork != nil || savingEdits ||
-            live.state == .starting || live.servicingEdit
-        PDFDiffScheduler.shared.activity(root, busy: busy)
-    }
+    var idleCompileWork: DispatchWorkItem?
     let bib = BibIndex()
 
     private var watcher: FileWatcher?
@@ -175,8 +168,13 @@ final class ProjectModel {
         self.live = Sprig(project: root)
         self.git = GitService(root: root)
         compiler.engine = settings.engine
-        compiler.activityChanged = { [weak self] in self?.updateBuildActivity() }
-        live.activityChanged = compiler.activityChanged
+        compiler.comparisonRun = { [weak self] in
+            guard let self, self.comparison.active, !self.live.isRunning else { return false }
+            self.comparison.fallback()
+            return true
+        }
+        live.onFallback = { [weak self] in self?.comparison.fallback() }
+        live.onError = { [weak self] file, line in self?.comparison.typesetError(file: file, line: line) }
         compiler.onFinish = { [weak self] in self?.buildFinished() }
         live.onFullPDF = { [weak self] in self?.liveProducedPDF() }
         detectMainFile()
@@ -307,7 +305,6 @@ final class ProjectModel {
             buffer.scheduleMarkdownSave()
             return
         }
-        if !savingEdits { savingEdits = true }
         noteTyping(buffer)
         saveWork?.cancel()
         saveRevision += 1
@@ -322,7 +319,6 @@ final class ProjectModel {
     private func autosaveSources(revision: Int) {
         let dirty = buffers.values.filter { !$0.isMarkdown && $0.isDirty && !$0.hasConflict }
         var remaining = dirty.count
-        if remaining == 0 { savingEdits = false }
         var wroteAny = false
         for buffer in dirty {
             buffer.autosave { [weak self] written in
@@ -335,9 +331,8 @@ final class ProjectModel {
                     }
                 }
                 remaining -= 1
-                if remaining == 0, self.saveRevision == revision { self.savingEdits = false }
                 guard remaining == 0, wroteAny, self.saveRevision == revision,
-                      self.settings.liveCompile, !self.isCompletingCitation else { return }
+                      self.settings.liveCompile, !self.comparison.active, !self.isCompletingCitation else { return }
                 if self.live.state == .live {
                     self.scheduleIdleCompile()
                 } else {
@@ -348,7 +343,6 @@ final class ProjectModel {
     }
 
     func saveAll() {
-        savingEdits = false
         saveWork?.cancel()
         saveRevision += 1
         buffers.values.forEach { $0.save() }
@@ -439,12 +433,19 @@ final class ProjectModel {
         settings.save(to: root)
         if settings.engine != old.engine {
             compiler.engine = settings.engine
-            comparison.refresh()
             live.reset()
+            if comparison.active {
+                comparison.restart()
+                return
+            }
             compiler.run(clean: true)
         }
         if settings.mainFile != old.mainFile { live.reset(); detectMainFile() }
-        if settings.liveCompile != old.liveCompile, !settings.liveCompile { live.stop() }
+        if settings.liveCompile != old.liveCompile {
+            if comparison.active { comparison.restart() }
+            else if !settings.liveCompile { live.stop() }
+            else { startLivePreview() }
+        }
     }
 
     func copyLogForAgent() {

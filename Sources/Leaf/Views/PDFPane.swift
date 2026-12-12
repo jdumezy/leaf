@@ -75,34 +75,11 @@ struct PDFPane: View {
     @State private var selectionRect: CGRect?
 
     var body: some View {
-        let comparison = model.comparison
-        let dark = model.pdfDarkPages ?? (colorScheme == .dark)
-        GeometryReader { geometry in
-            let wide = geometry.size.width >= 850
-            let split = comparison.showPage && wide
-            let alternate = comparison.showPage && !wide && comparison.historical
-            VStack(spacing: 0) {
-                if comparison.enabled {
-                    PDFDiffBar(comparison: comparison, waiting: model.displayedPDF == nil, wide: wide)
-                }
-                ZStack(alignment: .trailing) {
-                    preview
-                        .frame(width: split ? (geometry.size.width - 1) / 2 : geometry.size.width)
-                        .opacity(alternate ? 0 : 1)
-                        .allowsHitTesting(!alternate)
-                        .accessibilityHidden(alternate)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if comparison.showPage, let doc = comparison.baseline, let result = comparison.result,
-                       let index = comparison.current {
-                        HistoricalPane(document: doc, result: result, index: index,
-                                       dark: dark, reading: model.pdfReadingMode)
-                            .frame(width: split ? (geometry.size.width - 1) / 2 : geometry.size.width)
-                            .opacity(wide || alternate ? 1 : 0)
-                            .allowsHitTesting(wide || alternate)
-                            .accessibilityHidden(!wide && !alternate)
-                    }
-                }
+        VStack(spacing: 0) {
+            if model.comparison.enabled {
+                PDFDiffBar(comparison: model.comparison, waiting: model.displayedPDF == nil)
             }
+            preview
         }
     }
 
@@ -111,7 +88,7 @@ struct PDFPane: View {
             if let shown = model.displayedPDF {
                 let dark = model.pdfDarkPages ?? (colorScheme == .dark)
                 let reading = model.pdfReadingMode
-                VellumPane(comparison: model.comparison, url: shown.url, generation: shown.generation, livePage: model.live.pageUpdate,
+                VellumPane(url: shown.url, generation: shown.generation, livePage: model.live.pageUpdate,
                            dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
                            fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { click in
                     if let file = click.sourceFile, let line = click.sourceLine {
@@ -194,7 +171,6 @@ struct PDFPane: View {
 
 /// The PDF pages, drawn by Vellum (no PDFKit).
 private struct VellumPane: NSViewRepresentable {
-    let comparison: PDFComparison
     let url: URL
     let generation: Int
     var livePage: Sprig.PageUpdate?
@@ -238,28 +214,6 @@ private struct VellumPane: NSViewRepresentable {
         view.dark = dark
         view.setReadingMode(reading)
         let c = context.coordinator
-        view.onDiffTime = { worker, main in
-            LeafLog.event(String(format: "PDF diff %.2f ms, main %.3f ms", worker * 1000, main * 1000))
-        }
-        view.onDiff = { [weak comparison, weak baseline = comparison.baseline] result, index in
-            guard let comparison, comparison.enabled, let baseline, comparison.baseline === baseline else { return }
-            comparison.result = result
-            comparison.current = index
-            if index == nil || index.map({ result.hunks[$0].old.isEmpty }) == true {
-                comparison.showPage = false
-                comparison.historical = false
-            }
-        }
-        view.onShowBaseline = { [weak comparison] in
-            comparison?.showPage = true
-            comparison?.historical = true
-        }
-        view.compare(with: comparison.baseline, label: comparison.label)
-        if c.diffStep != comparison.step.id {
-            c.diffStep = comparison.step.id
-            let backwards = comparison.step.backwards
-            DispatchQueue.main.async { [weak view] in view?.stepDiff(backwards: backwards) }
-        }
         if c.generation != generation || c.url != url {
             c.generation = generation
             c.url = url
@@ -334,7 +288,6 @@ private struct VellumPane: NSViewRepresentable {
         var liveSerial = -1
         var fontTable: URL?
         var findQuery: String?
-        var diffStep = 0
         var findStep = 0
         var findWasOpen = false
         var pdfOnly = false
@@ -454,13 +407,12 @@ private struct PDFFindBar: View {
 private struct PDFDiffBar: View {
     @Bindable var comparison: PDFComparison
     let waiting: Bool
-    let wide: Bool
 
     private var status: String {
         if comparison.failed { return comparison.status }
         if waiting { return "Waiting for first PDF" }
-        guard let result = comparison.result else { return comparison.status }
-        let count = result.hunks.count
+        guard comparison.active, comparison.status.isEmpty else { return comparison.status }
+        let count = comparison.changes.count
         if count == 0 { return "No changes" }
         if count == 1 { return "1 change" }
         if let n = comparison.current { return "\(n + 1) of \(count) changes" }
@@ -472,13 +424,11 @@ private struct PDFDiffBar: View {
             Menu {
                 Button("Compare with last commit") { comparison.select(previous: false) }
                 Button("Compare with previous commit") { comparison.select(previous: true) }
-                Divider()
-                Toggle("Prebuild PDF comparisons", isOn: $comparison.prebuild)
             } label: {
-                Text(comparison.previous ? "HEAD^ · \(comparison.key?.short ?? "")" : "HEAD")
+                Text(comparison.previous ? "HEAD^ · \(comparison.commit.map { String($0.prefix(8)) } ?? "")" : "HEAD")
             }
             .fixedSize()
-            .help(comparison.key?.commit ?? "Comparison revision")
+            .help(comparison.commit ?? "Comparison revision")
             Text(status)
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -497,25 +447,7 @@ private struct PDFDiffBar: View {
                         .accessibilityLabel("Next change")
                         .keyboardShortcut(.downArrow, modifiers: [.command, .option])
                 }
-                .disabled(comparison.result?.hunks.isEmpty != false)
-            }
-            if comparison.showPage {
-                if wide {
-                    Text("Current").foregroundStyle(.blue)
-                    Divider().frame(height: 14)
-                    Text(comparison.label).foregroundStyle(.red)
-                } else {
-                    Picker("Version", selection: $comparison.historical) {
-                        Text("Current").tag(false)
-                        Text(comparison.label).tag(true)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
-                }
-                Button { comparison.showPage = false } label: { Image(systemName: "rectangle") }
-                    .help("Close historical page")
-                    .accessibilityLabel("Close historical page")
+                .disabled(comparison.changes.isEmpty)
             }
             Button { comparison.toggle() } label: { Image(systemName: "xmark") }
                 .help("Close comparison")
@@ -527,36 +459,5 @@ private struct PDFDiffBar: View {
         .glassEffect()
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-}
-
-private struct HistoricalPane: NSViewRepresentable {
-    let document: VellumDocument
-    let result: PDFTextDiff
-    let index: Int
-    let dark: Bool
-    let reading: Bool
-
-    final class Coordinator {
-        var loading: VellumDocument?
-        var update: (() -> Void)?
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> VellumView { VellumView(frame: .zero) }
-
-    func updateNSView(_ view: VellumView, context: Context) {
-        let c = context.coordinator
-        view.dark = dark
-        view.setReadingMode(reading)
-        c.update = { [weak view] in
-            guard let view, view.document === document else { return }
-            view.showRemovals(result, at: index)
-        }
-        if view.document === document { c.update?() }
-        else if c.loading !== document {
-            c.loading = document
-            view.load(document: document) { [weak c] in c?.update?() }
-        }
     }
 }

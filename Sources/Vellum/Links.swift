@@ -131,6 +131,21 @@ public struct PageLink: @unchecked Sendable {
         return nil
     }
 
+    /// The exact location of a named XYZ destination, including its column.
+    public static func position(of name: String, in document: CGPDFDocument) -> (page: Int, point: CGPoint)? {
+        guard var object = named(name, in: document) else { return nil }
+        var dict: CGPDFDictionaryRef?
+        if CGPDFObjectGetValue(object, .dictionary, &dict), let dict, let d = PDFObjects.object(dict, "D") {
+            object = d
+        }
+        var array: CGPDFArrayRef?
+        var left: CGPDFReal = 0
+        guard CGPDFObjectGetValue(object, .array, &array), let array,
+              case .page(let page, let top?) = explicit(array, in: document),
+              CGPDFArrayGetNumber(array, 2, &left) else { return nil }
+        return (page, CGPoint(x: left, y: top))
+    }
+
     /// Named destination: the catalog's /Dests dictionary or its /Names /Dests name tree.
     private static func named(_ name: String, in document: CGPDFDocument) -> CGPDFObjectRef? {
         guard let catalog = document.catalog else { return nil }

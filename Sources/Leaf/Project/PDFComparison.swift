@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Vellum
 
@@ -5,38 +6,33 @@ import Vellum
 final class PDFComparison {
     let root: URL
     private weak var model: ProjectModel?
-    private var used: Bool
-    var prebuild: Bool {
-        didSet {
-            UserDefaults.standard.set(prebuild, forKey: "pdfPrebuild:" + root.path)
-            refresh()
-        }
-    }
     private(set) var enabled = false
     private(set) var previous = false
-    private(set) var baseline: VellumDocument?
+    private(set) var commit: String?
     private(set) var status = ""
     private(set) var failed = false
-    private(set) var key: BaselineKey?
-    var result: PDFTextDiff?
-    var current: Int?
-    var showPage = false
-    var historical = false
-    var step = (id: 0, backwards: false)
+    private(set) var current: Int?
+    private(set) var changes: [(file: URL, change: SourceDiff.Change)] = []
+    var active: Bool { enabled && commit != nil }
     var label: String { previous ? "HEAD^" : "HEAD" }
 
+    private let queue = DispatchQueue(label: "Leaf comparison sources", qos: .userInitiated)
+    private let cache = ComparisonSources()
     @ObservationIgnored private var watches: [FileWatcher] = []
     @ObservationIgnored private var snapshot: GitSnapshot?
     @ObservationIgnored private var commitObserver: NSObjectProtocol?
     @ObservationIgnored private var debounce: DispatchWorkItem?
     @ObservationIgnored private var revision = 0
-    @ObservationIgnored private var explicit = false
+    @ObservationIgnored private var main: URL?
+    @ObservationIgnored private var diffs: [URL: SourceDiff] = [:]
+    @ObservationIgnored private var marked: [URL: SourceDiff.Marked] = [:]
+    @ObservationIgnored private var coarse: [URL: Set<Int>] = [:]
+    @ObservationIgnored private var excluded = Set<URL>()
+    @ObservationIgnored private var buildWork: DispatchWorkItem?
+    @ObservationIgnored private var building: ComparisonBuild?
+    @ObservationIgnored private(set) var displayedBuild: ComparisonBuild?
 
-    init(root: URL) {
-        self.root = root
-        used = UserDefaults.standard.bool(forKey: "pdfCompared:" + root.path)
-        prebuild = UserDefaults.standard.object(forKey: "pdfPrebuild:" + root.path) as? Bool ?? true
-    }
+    init(root: URL) { self.root = root }
 
     func open(_ model: ProjectModel) {
         self.model = model
@@ -46,50 +42,77 @@ final class PDFComparison {
             if service.root == self.root || self.snapshot.map({ service.root.path == $0.root.path ||
                 service.root.path.hasPrefix($0.root.path + "/") }) == true { self.refresh() }
         }
-        refresh()
     }
 
     func close() {
         revision += 1
         debounce?.cancel()
         watches = []
+        cancelBuild()
         if let commitObserver { NotificationCenter.default.removeObserver(commitObserver) }
         model = nil
-        PDFDiffScheduler.shared.withdraw(root)
-        PDFDiffScheduler.shared.activity(root, busy: false)
     }
 
     func toggle() {
         enabled.toggle()
-        if enabled {
-            used = true
-            UserDefaults.standard.set(true, forKey: "pdfCompared:" + root.path)
-        }
-        if !enabled { PDFDiffScheduler.shared.withdraw(root) }
         previous = false
-        clear()
-        refresh()
+        if enabled {
+            refresh()
+        } else {
+            revision += 1
+            watches = []
+            snapshot = nil
+            restore()
+        }
+    }
+
+    private func restore() {
+        cancelBuild()
+        let wasMarked = commit != nil
+        commit = nil
+        current = nil
+        marked = [:]
+        diffs = [:]
+        changes = []
+        guard wasMarked, let model else { return }
+        model.live.stop()
+        if let pdf = model.compiler.pdfURL { model.show(pdf) } else { model.displayedPDF = nil }
+        displayedBuild = nil
+        model.startLivePreview()
+        if !model.live.isRunning { model.compiler.run(clean: false) }
     }
 
     func select(previous: Bool) {
         self.previous = previous
-        clear()
         refresh()
     }
 
     func navigate(backwards: Bool) {
-        step = (step.id + 1, backwards)
+        guard let model, !changes.isEmpty else { return }
+        let count = changes.count
+        let index = current.map { ($0 + (backwards ? count - 1 : 1)) % count } ?? (backwards ? count - 1 : 0)
+        current = index
+        let (file, change) = changes[index]
+        if model.layout != .split { model.layout = .split }
+        model.reveal(file: file, line: change.line, column: change.column)
+        let url = model.displayedPDF?.url, sync = model.syncPDF
+        let input = model.syncInput(file)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let target = url.flatMap { PDFComparison.destination(change.destination, in: $0) }
+                ?? sync.flatMap { SyncTeX.forward(pdf: $0, file: input, line: change.line, column: change.column) }
+            DispatchQueue.main.async { [weak self] in
+                guard self?.current == index, let target else { return }
+                self?.model?.pdfSyncTarget = target
+            }
+        }
     }
 
-    private func clear() {
-        key = nil
-        baseline = nil
-        current = nil
-        result = nil
-        showPage = false
-        historical = false
-        failed = false
-        status = "Checking \(label)…"
+    private static func destination(_ name: String, in url: URL) -> PDFSyncTarget? {
+        guard let pdf = CGPDFDocument(url as CFURL),
+              let (index, point) = PageLink.position(of: name, in: pdf),
+              let box = pdf.page(at: index + 1)?.getBoxRect(.mediaBox) else { return nil }
+        let rect = CGRect(x: point.x - box.minX, y: box.maxY - point.y, width: 40, height: 12)
+        return PDFSyncTarget(page: index + 1, rect: rect)
     }
 
     private func watch(_ repo: GitSnapshot) {
@@ -110,37 +133,45 @@ final class PDFComparison {
     }
 
     func refresh(retry: Bool = false) {
-        guard let model else { return }
+        guard enabled, let model else { return }
         revision += 1
-        let ticket = revision
-        guard enabled || (used && prebuild) else {
-            clear()
-            watches = []
-            snapshot = nil
-            PDFDiffScheduler.shared.withdraw(root)
-            return
+        let ticket = revision, previous = previous, main = model.mainFile?.standardizedFileURL
+        if !active {
+            failed = false
+            status = "Checking \(label)…"
         }
-        let main = model.mainFile, engine = model.settings.engine, previous = previous
-        let last = key
-        DispatchQueue.global(qos: .utility).async { [weak self, root] in
+        queue.async { [weak self, root, cache] in
             let resolution = Result { try GitSnapshot.resolve(root) }
-            let cached: VellumDocument?
-            if let repo = try? resolution.get(), let main,
-               let target = try? repo.key(main: main, engine: engine, previous: previous), target != last || retry {
-                cached = BaselineCache.shared.read(target)
-            } else { cached = nil }
+            let result = Result { () -> (String, [URL: String]) in
+                let repo = try resolution.get()
+                let commit = try repo.commit(previous: previous)
+                return (commit, try cache.read(project: root, commit: commit))
+            }
             DispatchQueue.main.async {
-                guard let self, self.revision == ticket else { return }
+                guard let self, let model = self.model, self.revision == ticket else { return }
+                if let repo = try? resolution.get() { self.watch(repo) }
+                guard self.revision == ticket else { return }
                 do {
-                    let repo = try resolution.get()
-                    self.watch(repo)
-                    guard self.revision == ticket else { return }
+                    let (commit, sources) = try result.get()
                     guard let main else { throw ComparisonError("No main file selected") }
-                    let target = try repo.key(main: main, engine: engine, previous: self.previous)
-                    self.prepare(target, repo: repo, cached: cached, retry: retry)
+                    guard retry || commit != self.commit || main != self.main else { return }
+                    self.cancelBuild()
+                    self.main = main
+                    self.commit = commit
+                    self.coarse = [:]
+                    self.diffs = [:]
+                    self.marked = [:]
+                    self.current = nil
+                    for file in model.texFiles {
+                        guard let text = model.text(of: file) else { continue }
+                        let diff = SourceDiff(head: sources[file] ?? "", main: file == main, id: stableHash(file.path))
+                        self.diffs[file] = diff
+                        self.marked[file] = diff.mark(text)
+                    }
+                    self.index()
+                    self.restart()
                 } catch {
-                    PDFDiffScheduler.shared.withdraw(root)
-                    self.clear()
+                    self.restore()
                     self.failed = true
                     self.status = error.localizedDescription
                 }
@@ -148,30 +179,146 @@ final class PDFComparison {
         }
     }
 
-    private func prepare(_ target: BaselineKey, repo: GitSnapshot, cached: VellumDocument?, retry: Bool) {
-        guard retry || target != key || enabled != explicit else { return }
-        let updating = key != nil && key != target
-        clear()
-        key = target
-        explicit = enabled
-        if let cached {
-            PDFDiffScheduler.shared.withdraw(root)
-            if enabled {
-                baseline = cached
-                status = "Comparing · " + target.short
+    // Follow preamble inputs transitively. A file read before the document may
+    // define macros, including ones whose bodies look exactly like prose.
+    private func index() {
+        guard let main else { return }
+        let base = main.deletingLastPathComponent()
+        var seen = Set<URL>()
+        var ordered: [(file: URL, change: SourceDiff.Change)] = []
+        excluded = []
+        func visit(_ file: URL, preamble: Bool) {
+            guard let doc = marked[file] else { return }
+            if preamble {
+                guard excluded.insert(file).inserted else { return }
+            } else {
+                guard seen.insert(file).inserted else { return }
             }
+            var remaining = doc.changes[...]
+            for input in doc.inputs {
+                while let change = remaining.first, change.line <= input.line {
+                    ordered.append((file, remaining.removeFirst()))
+                }
+                visit(ProjectModel.texURL(input.name, relativeTo: base), preamble: preamble || input.preamble)
+            }
+            ordered.append(contentsOf: remaining.map { (file, $0) })
+        }
+        visit(main, preamble: false)
+        // Other inputs may be brought in by class files or user-defined commands.
+        for file in marked.keys.sorted(by: { $0.path < $1.path }) where !excluded.contains(file) {
+            visit(file, preamble: false)
+        }
+        changes = ordered.filter { !excluded.contains($0.file) }
+        if let current, !changes.indices.contains(current) { self.current = nil }
+    }
+
+    func buffers(over real: [URL: String]) -> [URL: String] {
+        guard active else { return real }
+        var result = real
+        for (file, doc) in marked where !excluded.contains(file) { result[file] = doc.text }
+        return result
+    }
+
+    /// The editor reports real-buffer coordinates. Sprig has only ever seen the
+    /// previous marked text and must receive a replacement relative to that text.
+    func edit(_ buffer: TextBuffer, range: NSRange, text: String) {
+        guard let model else { return }
+        let file = buffer.url.standardizedFileURL
+        guard active, file.pathExtension.lowercased() == "tex", !excluded.contains(file) else {
+            model.live.edit(file: file, range: range, text: text)
+            if active && !model.live.isRunning { fallback(after: 0.65) }
             return
         }
-        status = (updating ? "Updating to" : "Preparing \(label)") + " · " + target.short
-        PDFDiffScheduler.shared.request(root, key: target, snapshot: repo, explicit: enabled) { [weak self] outcome in
-            guard let self, self.key == target, self.enabled else { return }
-            switch outcome {
-            case let .success(doc):
-                self.baseline = doc
-                self.status = "Comparing · " + target.short
-            case let .failure(error):
-                self.failed = true
-                self.status = "\(target.short) · \(error.localizedDescription)"
+        if diffs[file] == nil { diffs[file] = SourceDiff(head: "", main: file == main, id: stableHash(file.path)) }
+        coarse[file] = nil
+        update(file, text: buffer.text)
+    }
+
+    private func update(_ file: URL, text: String) {
+        guard let model, let diff = diffs[file] else { return }
+        let old = marked[file], oldExcluded = excluded
+        let next = diff.mark(text, coarse: coarse[file] ?? [])
+        marked[file] = next
+        index()
+        guard let old, oldExcluded == excluded, !excluded.contains(file) else {
+            restart()
+            return
+        }
+        if let edit = SourceDiff.replacement(from: old.text, to: next.text) {
+            model.live.edit(file: file, range: edit.range, text: edit.text)
+        }
+        if !model.live.isRunning { fallback(after: 0.65) }
+    }
+
+    func restart() {
+        guard active, let model else { return }
+        cancelBuild()
+        status = ""
+        failed = false
+        model.idleCompileWork?.cancel()
+        model.idleCompileWork = nil
+        model.live.stop()
+        model.startLivePreview()
+        if !model.live.isRunning { fallback() }
+    }
+
+    /// Retry the nearest marked region just once, without replaying old TeX.
+    @discardableResult
+    func typesetError(file: String, line: Int) -> Bool {
+        guard active, let main, let model, model.compiler.state == .succeeded, !file.isEmpty else { return false }
+        let url = URL(fileURLWithPath: file, relativeTo: main.deletingLastPathComponent()).standardizedFileURL
+        guard let doc = marked[url], let text = model.text(of: url),
+              let change = doc.changes.min(by: { abs($0.line + 1 - line) < abs($1.line + 1 - line) }),
+              coarse[url, default: []].insert(change.line).inserted else { return false }
+        update(url, text: text)
+        return true
+    }
+
+    func liveReady() {
+        cancelBuild()
+        displayedBuild = nil
+        failed = false
+        status = ""
+    }
+
+    private func cancelBuild() {
+        buildWork?.cancel()
+        building?.cancel()
+        building = nil
+        buildWork = nil
+    }
+
+    func fallback(after delay: TimeInterval = 0) {
+        guard active, let model, !model.live.isRunning else { return }
+        cancelBuild()
+        let work = DispatchWorkItem { [weak self] in self?.build() }
+        buildWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func build() {
+        guard let model, active, !model.live.isRunning, let main else { return }
+        let job = ComparisonBuild(), engine = model.settings.engine
+        building = job
+        failed = false
+        status = "Compiling comparison…"
+        let texts = buffers(over: model.dirtyTexts)
+        queue.async { [weak self, root] in
+            let result = Result { try job.build(root: root, main: main, engine: engine, buffers: texts) }
+            DispatchQueue.main.async {
+                guard let self, self.building === job, let model = self.model, !model.live.isRunning else { return }
+                self.building = nil
+                switch result {
+                case .success(let pdf):
+                    self.status = ""
+                    self.displayedBuild = job
+                    model.show(pdf)
+                case .failure(let error):
+                    if let diagnostic = error as? ComparisonBuild.TeXError,
+                       self.typesetError(file: diagnostic.file, line: diagnostic.line) { return }
+                    self.failed = true
+                    self.status = error.localizedDescription
+                }
             }
         }
     }

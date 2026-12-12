@@ -46,10 +46,6 @@ public final class VellumView: NSView {
     public var onFindRequest: ((NSTextFinder.Action) -> Void)?
     var findResults: [FindResult] = []
     var findCurrent: Int?
-    let comparison = DiffState()
-    public var onDiff: ((PDFTextDiff, Int?) -> Void)?
-    public var onDiffTime: ((TimeInterval, TimeInterval) -> Void)?
-    public var onShowBaseline: (() -> Void)?
 
     public private(set) var document: VellumDocument?
     public private(set) var pages: [DisplayPage] = []
@@ -340,10 +336,8 @@ public final class VellumView: NSView {
         let selected = selectionRanges().map(\.0)
         let selectionKept = !selected.isEmpty && old.count == display.count
             && selected.allSatisfy { old[$0].key == display[$0].key }
-        let changed = document !== doc
         document = doc
         pages = display
-        if changed, comparison.baseline != nil { scheduleDiff() }
         if refit || !hadPages { fitsWidth = true }
         if !selectionKept { clearSelection(notify: true) }
 
@@ -405,7 +399,6 @@ public final class VellumView: NSView {
     }
 
     @objc private func scrolled() {
-        drawDiff()
         updateRenders()
         reportSelectionRect()
     }
@@ -415,7 +408,6 @@ public final class VellumView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for layer in pageLayers { layer.dark = dark }
-        drawDiff(force: true)
         CATransaction.commit()
         updateRenders()
     }

@@ -15,7 +15,7 @@ extension ProjectModel {
     /// latexmk finished: show its PDF unless you typed since it started (then the live pages are
     /// newer), and start or refresh the live engine with its .aux/.bbl.
     func buildFinished() {
-        if let pdf = compiler.pdfURL {
+        if !comparison.active, let pdf = compiler.pdfURL {
             let typedSince = live.state == .live && (live.lastEditAt.map { $0 > compiler.startedAt } ?? false)
             // While the live preview runs, a build started by a pause in typing only refreshes its
             // references (reload below): swapping its PDF in would redraw every page for nothing
@@ -36,21 +36,27 @@ extension ProjectModel {
     }
 
     func liveProducedPDF() {
-        if let url = live.fullPDF { show(url) }
+        if let url = live.fullPDF {
+            if comparison.active { comparison.liveReady() }
+            show(url)
+        }
     }
 
-    private func show(_ url: URL) {
+    func show(_ url: URL) {
         displayCounter += 1
         displayedPDF = DisplayedPDF(url: url, generation: displayCounter)
+    }
+
+    var dirtyTexts: [URL: String] {
+        Dictionary(uniqueKeysWithValues: buffers.values.filter(\.isDirty).map { ($0.url, $0.text) })
     }
 
     /// Starts the live engine for this project if it can run (called after builds and when the
     /// window comes to the front; only the frontmost project keeps one).
     func startLivePreview() {
         guard settings.liveCompile, !live.isRunning, let main = mainFile, compiler.pdfURL != nil else { return }
-        let dirty = buffers.values.filter(\.isDirty)
         live.start(root: root, main: main, engine: compiler.effectiveEngine(for: main), aux: compiler.buildDirectory,
-                   buffers: Dictionary(uniqueKeysWithValues: dirty.map { ($0.url, $0.text) }),
+                   buffers: comparison.buffers(over: dirtyTexts),
                    pages: CGPDFDocument(compiler.pdfURL! as CFURL)?.numberOfPages ?? 0)
     }
 

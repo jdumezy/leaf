@@ -27,7 +27,7 @@ extension ProjectModel {
             buffer.onTextChange = { [weak self, weak buffer] range, text in
                 guard let self, let buffer, !buffer.isMarkdown else { return }
                 self.lastChange = (buffer.url.standardizedFileURL, range, text)
-                self.live.edit(file: buffer.url, range: range, text: text)
+                self.comparison.edit(buffer, range: range, text: text)
             }
             buffer.onConflict = { [weak self, weak buffer] in
                 guard let self, let buffer else { return }
@@ -206,7 +206,8 @@ extension ProjectModel {
         if bibChanged { reindexBibliographies() }
         let analysisInputChanged = treeChanged && urls.contains { ["tex", "sty", "ltx"].contains($0.pathExtension.lowercased()) }
         if reloaded || analysisInputChanged { scheduleAnalysis() }
-        if reloaded && settings.liveCompile { compiler.run(clean: false, automatic: true) }
+        if analysisInputChanged && comparison.active { comparison.refresh(retry: true) }
+        if reloaded && settings.liveCompile && !comparison.active { compiler.run(clean: false, automatic: true) }
         git.refresh()
     }
 

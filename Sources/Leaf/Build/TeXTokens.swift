@@ -1,0 +1,222 @@
+import Foundation
+
+/// Byte offsets are into the original UTF-8. Trivia stays in the source, so reflowing
+/// a paragraph doesn't turn every space into an edit.
+struct TeXTokens {
+    enum Kind { case word, format, math, display, alignment, reference, structural, opaque, boundary }
+    struct Token {
+        let bytes: ArraySlice<UInt8>
+        let line: Int
+        let kind: Kind
+        var start: Int { bytes.startIndex }
+        var end: Int { bytes.endIndex }
+        var text: String { String(decoding: bytes, as: UTF8.self) }
+    }
+
+    let bytes: [UInt8]
+    private(set) var tokens: [Token] = []
+    private(set) var hasBody = false
+    private(set) var end = 0
+    struct Input {
+        let name: String
+        let preamble: Bool
+        let line: Int
+    }
+    private(set) var inputs: [Input] = []
+    private var i = 0
+    private var line = 0
+
+    init(_ text: String, main: Bool) {
+        bytes = Array(text.utf8)
+        tokens.reserveCapacity(bytes.count / 5)
+        hasBody = !main
+        while i < bytes.count {
+            if space(bytes[i]) {
+                advance()
+                continue
+            }
+            let start = i, first = line
+            let kind = scan(preamble: !hasBody)
+            if kind == .boundary {
+                if bytes[start...].starts(with: #"\end"#.utf8) {
+                    end = start
+                    return
+                }
+                hasBody = true
+                continue
+            }
+            if hasBody { tokens.append(Token(bytes: bytes[start..<i], line: first, kind: kind)) }
+        }
+        end = i
+        // At EOF append deletions before a trailing comment, never in it.
+        if let last = tokens.last, last.bytes.first == 37, last.end == end { end = last.start }
+    }
+
+    private func space(_ b: UInt8) -> Bool { b == 32 || b == 10 || b == 9 || b == 13 }
+    private func letter(_ b: UInt8) -> Bool { (65...90).contains(b) || (97...122).contains(b) || b == 64 }
+    private func word(_ b: UInt8) -> Bool { letter(b) || (48...57).contains(b) || b >= 128 }
+    private var byte: UInt8 { i < bytes.count ? bytes[i] : 0 }
+
+    private mutating func advance() {
+        if byte == 10 { line += 1 }
+        i += 1
+    }
+
+    private mutating func comment() {
+        while i < bytes.count && byte != 10 { advance() }
+    }
+
+    private mutating func control() -> String {
+        i += 1
+        let start = i
+        if letter(byte) {
+            while letter(byte) { i += 1 }
+        } else if i < bytes.count {
+            advance()
+            while byte & 0xC0 == 0x80 { i += 1 }
+        }
+        return String(decoding: bytes[start..<i], as: UTF8.self)
+    }
+
+    /// Consume an entire group, including nested groups, escaped braces and comments.
+    private mutating func group() -> Bool {
+        let optional = byte == 91
+        var depth = 0
+        repeat {
+            switch byte {
+            case 92: _ = control()
+            case 37: comment()
+            case 123:
+                depth += 1
+                i += 1
+            case 125:
+                depth -= 1
+                i += 1
+                if depth == 0 && !optional { return true }
+            case 93 where optional && depth == 0:
+                i += 1
+                return true
+            default: advance()
+            }
+        } while i < bytes.count
+        return false
+    }
+
+    /// A percent comment may separate a command from a mandatory argument.
+    private mutating func argument() -> Bool {
+        let saved = (i, line)
+        while space(byte) || byte == 37 {
+            if byte == 37 { comment() } else { advance() }
+        }
+        if byte == 123 || byte == 91 { return true }
+        (i, line) = saved
+        return false
+    }
+
+    private mutating func through(_ delimiter: String, literal: Bool = false) -> Bool {
+        let pattern = Array(delimiter.utf8)
+        while i < bytes.count {
+            if byte == pattern[0], bytes[i...].starts(with: pattern) {
+                i += pattern.count
+                return true
+            }
+            if !literal && byte == 37 { comment() }
+            else if !literal && byte == 92 { _ = control() }
+            else { advance() }
+        }
+        return false
+    }
+
+    private static let formatted: Set<String> = ["textbf", "textit", "texttt", "textsf", "textrm",
+        "textsc", "emph", "underline", "mbox", "textnormal", "textsuperscript", "textsubscript"]
+    private static let alignments: Set<String> = ["align", "alignat", "flalign", "eqnarray", "gather", "multline"]
+    private static let literals: Set<String> = ["verbatim", "Verbatim", "lstlisting", "minted", "comment",
+        "filecontents", "tikzpicture", "picture", "algorithmic", "luacode", "alltt", "SaveVerbatim"]
+
+    private mutating func scan(preamble: Bool) -> Kind {
+        switch byte {
+        case 37:
+            comment()
+            return .opaque
+        case 123:
+            _ = group()
+            return .opaque
+        case 36:
+            i += 1
+            if byte == 36 {
+                i += 1
+                return through("$$") ? .display : .opaque
+            }
+            return through("$") ? .math : .opaque
+        case 92: break
+        case 38, 35, 125, 94, 95, 126:
+            advance()
+            return .opaque
+        default:
+            if word(byte) { while word(byte) { i += 1 } } else { advance() }
+            return .word
+        }
+
+        let first = line
+        let name = control()
+        if name == "(" { return through(#"\)"#) ? .math : .opaque }
+        if name == "[" { return through(#"\]"#) ? .display : .opaque }
+        if byte == 42 { i += 1 }
+        if name == "verb" || name == "lstinline" || name == "mintinline" {
+            if byte == 91 { _ = group() }
+            if name == "mintinline", byte == 123 { _ = group() }
+            if byte == 123 { _ = group() }
+            else if i < bytes.count {
+                let delimiter = byte
+                advance()
+                while i < bytes.count && byte != delimiter && byte != 10 { advance() }
+                if byte == delimiter { advance() }
+            }
+            return .structural
+        }
+        if name == "begin" || name == "end", argument(), byte == 123 {
+            let at = i
+            guard group() else { return .opaque }
+            let env = String(decoding: bytes[(at + 1)..<(i - 1)], as: UTF8.self)
+            if env == "document" { return .boundary }
+            if name == "end" { return .structural }
+            let base = env.hasSuffix("*") ? String(env.dropLast()) : env
+            let closing = "\\end{\(env)}"
+            if Self.literals.contains(base) {
+                _ = through(closing, literal: true)
+                return .structural
+            }
+            if Self.alignments.contains(base) { return through(closing) ? .alignment : .opaque }
+            if ["equation", "displaymath", "math"].contains(base) {
+                guard through(closing) else { return .opaque }
+                return base == "math" ? .math : .display
+            }
+        }
+        let isInput = name == "input" || name == "include" || name == "subfile"
+        var mandatory = false
+        while argument() {
+            let start = i
+            if byte == 123 { mandatory = true }
+            guard group() else { return .opaque }
+            if isInput && bytes[start] == 123 {
+                let path = String(decoding: bytes[(start + 1)..<(i - 1)], as: UTF8.self)
+                inputs.append(Input(name: path, preamble: preamble, line: first))
+            }
+        }
+        if name == "input" && !mandatory {
+            while space(byte) { advance() }
+            let start = i
+            while i < bytes.count && !space(byte) && byte != 37 { advance() }
+            let path = String(decoding: bytes[start..<i], as: UTF8.self)
+            inputs.append(Input(name: path, preamble: preamble, line: first))
+        }
+        if name == "\\" || name == "begin" || name == "end" || name == "hline" || name == "cline" {
+            return .opaque
+        }
+        if mandatory && Self.formatted.contains(name) { return .format }
+        if mandatory && (name.lowercased().contains("cite") || name.lowercased().hasSuffix("ref")) {
+            return .reference
+        }
+        return .structural
+    }
+}

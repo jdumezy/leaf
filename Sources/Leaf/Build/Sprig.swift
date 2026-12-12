@@ -30,14 +30,9 @@ final class Sprig {
     /// Display lists instead of page PDFs (off: `defaults write <bundle id> SprigDisplayLists -bool NO`).
     static var displayLists: Bool { UserDefaults.standard.object(forKey: "SprigDisplayLists") as? Bool ?? true }
 
-    var activityChanged: (() -> Void)?
-    private(set) var servicingEdit = false { didSet { activityChanged?() } }
-    private(set) var state: State = .off {
-        didSet {
-            if !isRunning { servicingEdit = false }
-            activityChanged?()
-        }
-    }
+    var onFallback: (() -> Void)?
+    var onError: ((String, Int) -> Void)?
+    private(set) var state: State = .off
     private(set) var pageUpdate: PageUpdate?
     /// The newest complete live PDF (a private copy: the engine deletes its own files).
     private(set) var fullPDF: URL?
@@ -51,7 +46,6 @@ final class Sprig {
     private var process: Process?
     private var input: FileHandle?
     private let writeQueue = DispatchQueue(label: "leaf.live.write")
-    private var lineBuffer = Data()
     private var newestGeneration = -1
     /// Set when a reload is sent: the engine then numbers its runs from 1 again.
     private var reloadSent = false
@@ -62,9 +56,13 @@ final class Sprig {
     /// Pages on screen (1-based); nil: unknown.
     private var visiblePages: [Int]?
     private let copies: URL
-    /// The newest font table (a private copy) display lists refer to. Pipe queue only.
-    private var fontTable: URL?
-    private var fontTableSerial = 0
+    // A previous helper may still drain its pipe during a comparison toggle.
+    // Keep partial lines, font tables and queued UI events scoped to one launch.
+    private final class Session: @unchecked Sendable {
+        var lineBuffer = Data()
+        var fontTable: URL?
+    }
+    private var session: Session?
 
     /// The one engine running (memory: about 0.5–0.7 GB). Starting another stops it.
     private static weak var active: Sprig?
@@ -159,10 +157,12 @@ final class Sprig {
         p.standardInput = stdin
         p.standardOutput = stdout
         p.standardError = FileHandle.nullDevice
+        let session = Session()
+        self.session = session
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
-            self?.received(data)
+            self?.received(data, session: session)
         }
         p.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { self?.exited(p) }
@@ -206,6 +206,8 @@ final class Sprig {
 
     func stop() {
         startTimeout?.cancel()
+        session = nil
+        pageUpdate = nil
         guard let p = process else { return }
         stopping = true
         send(["close": true])
@@ -230,6 +232,7 @@ final class Sprig {
         if let since = liveSince, Date().timeIntervalSince(since) > 120 { failures = 0 }
         liveSince = nil
         if counts { failures += 1 }
+        onFallback?()
     }
 
     private func exited(_ p: Process) {
@@ -243,6 +246,7 @@ final class Sprig {
             fallBack("the live engine stopped unexpectedly")
         } else {
             state = .off   // the next build starts it again
+            onFallback?()
         }
     }
 
@@ -251,7 +255,6 @@ final class Sprig {
     /// An edit to an open file, as NSTextStorage reports it: `range` in the text before the edit.
     func edit(file: URL, range: NSRange, text: String) {
         guard isRunning else { return }
-        if !servicingEdit { servicingEdit = true }
         lastEditAt = Date()
         send(["edit": file.path, "range": [range.location, range.length], "text": text])
     }
@@ -301,13 +304,13 @@ final class Sprig {
 
     /// Called on the pipe's queue: splits lines and reads any PDF right away (the engine deletes
     /// page files a few generations later).
-    private func received(_ data: Data) {
-        lineBuffer.append(data)
-        while let newline = lineBuffer.firstIndex(of: 0x0A) {
-            let line = lineBuffer[lineBuffer.startIndex..<newline]
-            lineBuffer.removeSubrange(lineBuffer.startIndex...newline)
+    private func received(_ data: Data, session: Session) {
+        session.lineBuffer.append(data)
+        while let newline = session.lineBuffer.firstIndex(of: 0x0A) {
+            let line = session.lineBuffer[session.lineBuffer.startIndex..<newline]
+            session.lineBuffer.removeSubrange(session.lineBuffer.startIndex...newline)
             guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-            handle(event)
+            handle(event, session: session)
         }
     }
 
@@ -324,19 +327,19 @@ final class Sprig {
         }
     }
 
-    private func keepFontTable(_ path: String) {
-        fontTableSerial += 1
-        let copy = copies.appendingPathComponent("fonts-\(fontTableSerial)-\(UUID().uuidString.prefix(6)).ldf")
+    private func keepFontTable(_ path: String, session: Session) {
+        let copy = copies.appendingPathComponent("fonts-\(UUID().uuidString.prefix(6)).ldf")
         guard (try? FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: copy)) != nil else { return }
-        if let previous = fontTable {
+        if let previous = session.fontTable {
             Self.removeLater(previous, after: 30)
         }
-        fontTable = copy
+        session.fontTable = copy
     }
 
-    private func handle(_ event: [String: Any]) {
+    private func handle(_ event: [String: Any], session: Session) {
         if event["opened"] != nil {
             DispatchQueue.main.async {
+                guard self.session === session else { return }
                 self.startTimeout?.cancel()
                 if self.state == .starting { self.state = .live; self.liveSince = Date() }
                 self.unexpectedExits = 0
@@ -344,11 +347,11 @@ final class Sprig {
             }
         } else if let page = event["page"] as? Int, let path = event["dl"] as? String {
             let generation = event["gen"] as? Int ?? 0
-            if let fonts = event["fonts"] as? String { keepFontTable(fonts) }
+            if let fonts = event["fonts"] as? String { keepFontTable(fonts, session: session) }
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
-            let fonts = fontTable
+            let fonts = session.fontTable
             DispatchQueue.main.async {
-                guard self.accepts(generation) else { return }
+                guard self.session === session, self.accepts(generation) else { return }
                 LeafLog.note("live page \(page) updated")
                 self.serial += 1
                 self.pageUpdate = PageUpdate(serial: self.serial, page: page, content: .displayList(data, fonts: fonts))
@@ -359,7 +362,7 @@ final class Sprig {
             let pdfPage = event["pdf_page"] as? Int ?? page
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
             DispatchQueue.main.async {
-                guard self.accepts(generation) else { return }
+                guard self.session === session, self.accepts(generation) else { return }
                 self.serial += 1
                 self.pageUpdate = PageUpdate(serial: self.serial, page: page, content: .pdf(data, pdfPage: pdfPage))
             }
@@ -368,22 +371,29 @@ final class Sprig {
             let copy = copies.appendingPathComponent("live-\(generation)-\(UUID().uuidString.prefix(6)).pdf")
             guard (try? FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: copy)) != nil else { return }
             DispatchQueue.main.async {
-                guard self.accepts(generation) else {
+                guard self.session === session, self.accepts(generation) else {
                     try? FileManager.default.removeItem(at: copy)
                     return
                 }
                 let previous = self.fullPDF
                 self.fullPDF = copy
                 self.fullPDFSerial += 1
-                self.servicingEdit = false
                 self.onFullPDF?()
                 // Keep the previous copy a moment: the view may still be reading it.
                 if let previous {
                     Self.removeLater(previous, after: 5)
                 }
             }
+        } else if event["error"] != nil, let file = event["file"] as? String, let line = event["line"] as? Int {
+            DispatchQueue.main.async {
+                guard self.session === session else { return }
+                self.onError?(file, line)
+            }
         } else if let reason = event["fallback"] as? String {
-            DispatchQueue.main.async { self.fallBack(reason) }
+            DispatchQueue.main.async {
+                guard self.session === session else { return }
+                self.fallBack(reason)
+            }
         }
     }
 }
