@@ -173,13 +173,18 @@ local function need_line(x, y)
   return l
 end
 
-local function note_source(n)
+-- A line's source: its first interword space if it has one ("strong": made while its text was
+-- read, so in the right \input file and on the right line), else the first node that has one.
+-- The line box itself and its margin glue are made when the paragraph ends, which for the last
+-- paragraph of an \input file is in the file that \input it. Glyphs carry no SyncTeX fields.
+local function note_source(n, strong)
   local l = W.line
-  if l and l.file == 0xFFFF and d_synctex then
-    local tag, ln = d_synctex(n)
-    if tag and tag > 0 and ln and ln > 0 then
-      l.file, l.line = file_index(tag), ln
-    end
+  if not l or l.strong or not d_synctex then return end
+  if l.file ~= 0xFFFF and not strong then return end
+  local tag, ln = d_synctex(n)
+  if tag and tag > 0 and ln and ln > 0 then
+    l.file, l.line = file_index(tag), ln
+    if strong then l.strong = true end
   end
 end
 
@@ -868,7 +873,8 @@ local function hitems(head, box, x, y, left)
       end
       x = x + w
     elseif id == ID.glue then
-      note_source(n)
+      local st = d_getsubtype(n)
+      note_source(n, st == 0 or st == 13 or st == 14) -- user, \spaceskip, \xspaceskip glue
       local w = d_effective_glue(n, box) or d_getwidth(n)
       local leader = d_getleader(n)
       if leader then

@@ -51,11 +51,66 @@ extension ProjectModel {
         let line = max(0, oneBased - 1)
         let file = URL(fileURLWithPath: path, relativeTo: compiler.pdfURL?.deletingLastPathComponent()).standardizedFileURL
         if layout == .pdf { layout = .split }
-        if let word, let text = text(of: file), let hit = Self.locate(word: word, near: line, in: text) {
+        jump(to: file, line: line, word: word)
+    }
+
+    /// Reveals the clicked word near `line` of `file`. When it isn't there and the line is an
+    /// `\input`/`\include` (or just after one), the text came from that file: TeX tags a
+    /// paragraph with the file being read when it ends, and the last paragraph of an included
+    /// file (or text a macro there expands, like \lipsum) ends after the file has closed.
+    private func jump(to file: URL, line: Int, word: String?) {
+        let text = text(of: file)
+        if let word, let text, let hit = Self.locate(word: word, near: line, in: text) {
             reveal(file: file, line: hit.line, column: hit.column, length: hit.length)
-        } else {
-            reveal(file: file, line: line)
+            return
         }
+        if let text, let included = Self.included(near: line, in: text) {
+            for base in [file.deletingLastPathComponent(), mainFile?.deletingLastPathComponent()].compactMap({ $0 }) {
+                let candidate = Self.texURL(included, relativeTo: base)
+                guard let inner = self.text(of: candidate) else { continue }
+                let lines = inner.components(separatedBy: "\n")
+                let last = lines.lastIndex { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? 0
+                if let word, let hit = Self.locate(word: word, inWholeText: inner, preferringBefore: last) {
+                    reveal(file: candidate, line: hit.line, column: hit.column, length: hit.length)
+                } else {
+                    reveal(file: candidate, line: last)
+                }
+                return
+            }
+        }
+        reveal(file: file, line: line)
+    }
+
+    /// The file named by an `\input{…}`, `\include{…}` or `\subfile{…}` on `line` or up to two
+    /// lines before it (blank or comment lines in between), nearest first.
+    static func included(near line: Int, in text: String) -> String? {
+        let lines = text.components(separatedBy: "\n")
+        var n = min(line, lines.count - 1)
+        while n >= 0, n >= line - 2 {
+            let code = lines[n].split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            if let m = code.firstMatch(of: /\\(?:input|include|subfile)\s*\{([^}]+)\}/) {
+                return String(m.1).trimmingCharacters(in: .whitespaces)
+            }
+            if !code.trimmingCharacters(in: .whitespaces).isEmpty { return nil }
+            n -= 1
+        }
+        return nil
+    }
+
+    static func texURL(_ name: String, relativeTo base: URL) -> URL {
+        var url = (name.hasPrefix("/") ? URL(fileURLWithPath: name)
+                   : base.appendingPathComponent(name)).standardizedFileURL
+        if url.pathExtension.isEmpty { url.appendPathExtension("tex") }
+        return url
+    }
+
+    /// The occurrence of `word` in `text` on the line closest to `line` (from below first).
+    static func locate(word: String, inWholeText text: String, preferringBefore line: Int) -> (line: Int, column: Int, length: Int)? {
+        let count = text.components(separatedBy: "\n").count
+        for distance in 0..<max(count, 1) where distance % 4 == 0 {
+            if let hit = locate(word: word, near: max(0, line - distance - 3), in: text) { return hit }
+        }
+        return nil
     }
 
     func syncFromPDF(page: Int, x: Double, y: Double, word: String? = nil) {
@@ -65,12 +120,7 @@ extension ProjectModel {
             DispatchQueue.main.async {
                 guard let (file, line) = result else { return }
                 if self.layout == .pdf { self.layout = .split }
-                if let word, let text = self.text(of: file),
-                   let hit = Self.locate(word: word, near: line, in: text) {
-                    self.reveal(file: file, line: hit.line, column: hit.column, length: hit.length)
-                } else {
-                    self.reveal(file: file, line: line)
-                }
+                self.jump(to: file, line: line, word: word)
             }
         }
     }
