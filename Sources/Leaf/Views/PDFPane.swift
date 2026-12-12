@@ -88,7 +88,6 @@ struct PDFPane: View {
     @Environment(\.colorScheme) private var colorScheme
     /// Where the PDF selection ends, in the pane's coordinates (top-left origin).
     @State private var selectionRect: CGRect?
-    @State private var removal: PDFTextAnchor?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -105,9 +104,7 @@ struct PDFPane: View {
                 let dark = model.pdfDarkPages ?? (colorScheme == .dark)
                 let reading = model.pdfReadingMode
                 VellumPane(url: shown.url, generation: shown.generation, livePage: model.live.pageUpdate,
-                           comparison: model.comparison, onRemovalComment: { name in
-                               removal = model.comparison.locations.removalAnchor(name)
-                           }, dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
+                           comparison: model.comparison, dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
                            fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { model.syncFromPDF($0) },
                            onSelect: { anchor in
                     if model.pdfSelection != anchor { model.pdfSelection = anchor }
@@ -135,9 +132,6 @@ struct PDFPane: View {
                         model.pdfFindFocus += 1
                     }
                 })
-                .popover(item: $removal) { anchor in
-                    CommentForm(model: model, anchor: anchor)
-                }
                 .overlay(alignment: .topTrailing) {
                     if model.pdfFindShown {
                         PDFFindBar(model: model)
@@ -191,7 +185,6 @@ private struct VellumPane: NSViewRepresentable {
     let generation: Int
     var livePage: Sprig.PageUpdate?
     let comparison: PDFComparison
-    let onRemovalComment: (String) -> Void
     let dark: Bool
     let reading: Bool
     let syncTarget: PDFSyncTarget?
@@ -227,7 +220,6 @@ private struct VellumPane: NSViewRepresentable {
         view.onSourceClick = onCommandClick
         view.setRemovals(comparison.removals, label: comparison.label)
         view.onRemovalSelected = comparison.selectedRemoval
-        view.onRemovalComment = onRemovalComment
         view.onSelection = { selection in
             onSelect(selection.map {
                 PDFTextAnchor(start: $0.start, text: $0.text,

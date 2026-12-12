@@ -80,7 +80,6 @@ final class DiffMarker: NSButton {
 final class InkStack: NSView {
     struct Line { let image: CGImage; let size: CGSize }
     var lines: [Line] = [] { didSet { needsDisplay = true } }
-    var color: NSColor = .systemRed { didSet { needsDisplay = true } }
     static let gap: CGFloat = 7
     override var isFlipped: Bool { true }
 
@@ -97,12 +96,20 @@ final class InkStack: NSView {
 
     /// Height of the first `n` lines, so a collapsed card never cuts a line in half.
     func height(first n: Int) -> CGFloat {
-        lines.prefix(n).reduce(0) { $0 + $1.size.height * scale + Self.gap }
+        let height = lines.prefix(n).reduce(0) { $0 + $1.size.height * scale + Self.gap }
+        return max(0, height - 3)
     }
     private var scale: CGFloat = 1
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let color = DiffStyle.color(dark).cgColor
         var y: CGFloat = 0
         let waves = CGMutablePath()
         for line in lines.prefix(shownLines) {
@@ -114,7 +121,7 @@ final class InkStack: NSView {
                 context.scaleBy(x: 1, y: -1)
                 let target = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
                 context.clip(to: target, mask: line.image)
-                context.setFillColor(color.cgColor)
+                context.setFillColor(color)
                 context.fill(target)
                 context.restoreGState()
             }
@@ -122,7 +129,7 @@ final class InkStack: NSView {
             y = rect.maxY + Self.gap
         }
         context.addPath(waves)
-        context.setStrokeColor(color.cgColor)
+        context.setStrokeColor(color)
         context.setLineWidth(1)
         context.strokePath()
     }
@@ -205,14 +212,17 @@ final class RemovalCard: NSView {
 
     private let title = NSTextField(labelWithString: "")
     private let dismiss = NSButton()
+    private let glass = NSGlassEffectView()
     private let scroll = NSScrollView()
     private let list = FlippedView()
+    private static let inset: CGFloat = 12
+    private static let headerHeight: CGFloat = 28
+    private static let bottomInset: CGFloat = 8
     let rows: [RemovalRow]
     let page: Int
     var destination: String
     var resizeCard: (() -> Void)?
     var close: (() -> Void)?
-    var onComment: ((String) -> Void)?
     override var isFlipped: Bool { true }
 
     private final class FlippedView: NSView {
@@ -224,25 +234,32 @@ final class RemovalCard: NSView {
         self.page = page
         rows = entries.map { RemovalRow(entry: $0, expanded: expanded.contains($0.destination)) }
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.borderWidth = 0.75
-        layer?.borderColor = NSColor(srgbRed: 0.45, green: 0.54, blue: 0.68, alpha: 0.52).cgColor
+        let content = FlippedView()
+        glass.cornerRadius = 14
+        glass.autoresizingMask = [.width, .height]
+        glass.contentView = content
+        addSubview(glass)
         title.stringValue = "Removed from \(label) · page \(page)"
-        title.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        addSubview(title)
-        dismiss.title = "×"
-        dismiss.font = .systemFont(ofSize: 14, weight: .semibold)
+        title.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        title.textColor = .secondaryLabelColor
+        title.lineBreakMode = .byTruncatingTail
+        content.addSubview(title)
+        dismiss.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
+        dismiss.imagePosition = .imageOnly
+        dismiss.symbolConfiguration = .init(pointSize: 10, weight: .medium)
+        dismiss.contentTintColor = .secondaryLabelColor
+        dismiss.controlSize = .small
         dismiss.target = self
         dismiss.action = #selector(closeCard)
         dismiss.isBordered = false
+        dismiss.toolTip = "Close (Esc)"
         dismiss.setAccessibilityLabel("Close removals")
-        addSubview(dismiss)
+        content.addSubview(dismiss)
         scroll.drawsBackground = false
         scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
         scroll.documentView = list
-        addSubview(scroll)
+        content.addSubview(scroll)
         for row in rows {
             list.addSubview(row)
             row.resizeRow = { [weak self, weak row] in
@@ -251,7 +268,6 @@ final class RemovalCard: NSView {
                 self.resizeCard?()
                 if !row.frame.intersects(self.scroll.contentView.bounds) { self.show(row) }
             }
-            row.onComment = { [weak self] in self?.onComment?($0) }
         }
 
         // Typeset crops are prepared off the main thread, in reading order.
@@ -271,8 +287,15 @@ final class RemovalCard: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override var acceptsFirstResponder: Bool { true }
     @objc private func closeCard() { close?() }
     override func cancelOperation(_ sender: Any?) { close?() }
+
+    func focus() {
+        if window?.makeFirstResponder(dismiss) == false {
+            window?.makeFirstResponder(self)
+        }
+    }
 
     func showDestination() {
         if let row = rows.first(where: { $0.entry.destination == destination }) { show(row) }
@@ -284,34 +307,30 @@ final class RemovalCard: NSView {
     }
 
     var preferredWidth: CGFloat {
-        let base: CGFloat = rows.count == 1 && rows.first?.entry.passage.formula == true ? 248 : 310
-        return rows.reduce(base) { max($0, ceil($1.ink.widest * 1.2) + 28) }
+        let base = max(200, ceil(title.intrinsicContentSize.width) + 48)
+        return rows.reduce(base) { max($0, ceil($1.ink.widest * 1.2) + 2 * Self.inset) }
     }
 
-    private var measurement: (width: CGFloat, height: CGFloat, dark: Bool, size: CGSize)?
+    private var measurement: (width: CGFloat, height: CGFloat, size: CGSize)?
 
-    func measure(width: CGFloat, maxHeight: CGFloat, dark: Bool) -> CGSize {
-        if let m = measurement, m.width == width, m.height == maxHeight, m.dark == dark { return m.size }
-        appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        layer?.backgroundColor = DiffStyle.paper(dark).cgColor
-        let foreground: NSColor = dark ? .lightGray : NSColor(srgbRed: 0.25, green: 0.34, blue: 0.46, alpha: 1)
-        title.textColor = foreground
-        dismiss.contentTintColor = foreground
-        title.frame = CGRect(x: 14, y: 10, width: width - 46, height: 16)
-        dismiss.frame = CGRect(x: width - 28, y: 7, width: 22, height: 22)
-        let inner = width - 28
+    func measure(width: CGFloat, maxHeight: CGFloat) -> CGSize {
+        if let m = measurement, m.width == width, m.height == maxHeight { return m.size }
+        title.frame = CGRect(x: Self.inset, y: 7, width: width - Self.inset - 30, height: 15)
+        dismiss.frame = CGRect(x: width - 26, y: 4, width: 20, height: 20)
+        let inner = width - 2 * Self.inset
         var y: CGFloat = 0
         for (index, row) in rows.enumerated() {
-            let height = row.measure(width: inner, foreground: foreground, dark: dark, divider: index > 0)
+            let height = row.measure(width: inner, divider: index > 0)
             row.frame = CGRect(x: 0, y: y, width: inner, height: height)
             y += height
         }
-        let body = min(y, max(20, maxHeight - 42))
+        let chrome = Self.headerHeight + Self.bottomInset
+        let body = min(y, max(0, maxHeight - chrome))
         scroll.hasVerticalScroller = y > body
-        scroll.frame = CGRect(x: 14, y: 32, width: inner, height: body)
+        scroll.frame = CGRect(x: Self.inset, y: Self.headerHeight, width: inner, height: body)
         list.frame = CGRect(x: 0, y: 0, width: inner, height: y)
-        let size = CGSize(width: width, height: body + 42)
-        measurement = (width, maxHeight, dark, size)
+        let size = CGSize(width: width, height: body + chrome)
+        measurement = (width, maxHeight, size)
         return size
     }
 }
@@ -320,34 +339,31 @@ final class RemovalRow: NSView {
     let entry: RemovalCard.Entry
     let ink = InkStack()
     private let expand = NSButton()
-    private let comment = NSButton()
-    private let divider = StillLayer()
+    private let divider = NSBox()
     private let loading = NSTextField(labelWithString: "Preparing preview…")
     private(set) var expanded: Bool
     var resizeRow: (() -> Void)?
-    var onComment: ((String) -> Void)?
     override var isFlipped: Bool { true }
 
     init(entry: RemovalCard.Entry, expanded: Bool) {
         self.entry = entry
         self.expanded = expanded
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.addSublayer(divider)
-        for (button, action) in [(expand, #selector(toggle)), (comment, #selector(addComment))] {
-            button.target = self
-            button.action = action
-            button.isBordered = false
-            addSubview(button)
-        }
-        comment.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: nil)
-        comment.imagePosition = .imageLeading
+        divider.boxType = .separator
+        addSubview(divider)
+        expand.target = self
+        expand.action = #selector(toggle)
+        expand.isBordered = false
+        expand.controlSize = .small
+        expand.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         ink.setAccessibilityLabel(entry.passage.text)
         ink.setAccessibilityRole(.staticText)
+        ink.setAccessibilityElement(true)
         addSubview(ink)
-        loading.font = .systemFont(ofSize: 11.5)
-        loading.isHidden = !entry.cuts.isEmpty
+        loading.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        loading.textColor = .secondaryLabelColor
         addSubview(loading)
+        addSubview(expand)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -357,41 +373,31 @@ final class RemovalRow: NSView {
         resizeRow?()
     }
 
-    @objc private func addComment() { onComment?(entry.destination) }
-
     func setLines(_ lines: [InkStack.Line]) {
         ink.lines = lines
+        loading.isHidden = !lines.isEmpty
+        if lines.isEmpty && !entry.cuts.isEmpty { loading.stringValue = "Preview unavailable" }
         if entry.passage.formula, let line = lines.first {
             ink.preferredScale = min(3, 30 / line.size.height)
         }
     }
 
-    func measure(width: CGFloat, foreground: NSColor, dark: Bool, divider showDivider: Bool) -> CGFloat {
-        divider.backgroundColor = foreground.withAlphaComponent(0.25).cgColor
-        divider.frame = CGRect(x: 0, y: 0, width: width, height: 0.5)
+    func measure(width: CGFloat, divider showDivider: Bool) -> CGFloat {
+        divider.frame = CGRect(x: 0, y: 5, width: width, height: 1)
         divider.isHidden = !showDivider
-        let top: CGFloat = showDivider ? 10 : 0
-        loading.frame = CGRect(x: 0, y: top, width: width, height: 18)
-        loading.textColor = foreground
-        ink.color = DiffStyle.color(dark)
+        let top: CGFloat = showDivider ? 11 : 0
+        let placeholderHeight = ceil(loading.intrinsicContentSize.height)
+        loading.frame = CGRect(x: 0, y: top, width: width, height: placeholderHeight)
+        ink.isHidden = !loading.isHidden
         ink.shownLines = expanded ? ink.lines.count : min(3, ink.lines.count)
         _ = ink.layout(width: width)
-        let body = max(18, ceil(ink.height(first: ink.shownLines)))
+        let body = ink.isHidden ? placeholderHeight : ceil(ink.height(first: ink.shownLines))
         ink.frame = CGRect(x: 0, y: top, width: width, height: body)
-        expand.isEnabled = ink.lines.count > 3
-        expand.isHidden = !expand.isEnabled
-        let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        expand.attributedTitle = NSAttributedString(string: expanded ? "Collapse" : "Expand", attributes: [
-            .foregroundColor: foreground.withAlphaComponent(expand.isEnabled ? 1 : 0.5), .font: font
-        ])
-        comment.attributedTitle = NSAttributedString(string: "Comment", attributes: [.foregroundColor: foreground, .font: font])
-        comment.contentTintColor = foreground
+        expand.isHidden = ink.lines.count <= 3
+        guard !expand.isHidden else { return top + body }
+        expand.title = expanded ? "Collapse" : "Expand"
         expand.sizeToFit()
-        comment.sizeToFit()
-        expand.setFrameOrigin(CGPoint(x: -2, y: top + body + 3))
-        let wrap = expand.frame.width + comment.frame.width + 10 > width
-        comment.setFrameOrigin(CGPoint(x: expand.isHidden ? -2 : (wrap ? -2 : expand.frame.maxX + 8),
-                                       y: wrap ? expand.frame.maxY : expand.frame.minY))
-        return comment.frame.maxY + 9
+        expand.setFrameOrigin(CGPoint(x: 0, y: top + body + 2))
+        return expand.frame.maxY
     }
 }

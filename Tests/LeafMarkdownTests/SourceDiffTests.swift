@@ -114,29 +114,25 @@ final class SourceDiffTests: XCTestCase {
         XCTAssertTrue(retry.text.contains(#"\LeafDel{leaf.f.2}{old}\LeafAt{leaf.f.2.0.s}\LeafAdd{new}"#))
     }
 
-    func testComparisonCommentLocations() throws {
+    func testComparisonAdditionCommentLocation() throws {
         let file = URL(fileURLWithPath: "/paper/chap/intro.tex")
         let head = "Unchanged.\nOld passage here.\nNext."
         let current = "Unchanged.\nBlue\nwords here.\nNext."
         let doc = mark(head, current)
         let locations = PDFComparison.Locations(changes: doc.changes.map { (file, $0) })
-        let removed = try XCTUnwrap(locations.removalAnchor("leaf.test.2"))
-        XCTAssertEqual(removed.text, "Old passage")
         XCTAssertNil(locations.additionSource("leaf.test.2.99"))
         let blue = try XCTUnwrap(locations.additionSource("leaf.test.2.1"))
-        for (source, quote, line) in [(try XCTUnwrap(removed.source), removed.text, 1), (blue, "words", 2)] {
-            XCTAssertEqual(source.file, file)
-            XCTAssertEqual(source.line, line)
-            let comment = try XCTUnwrap(ProjectModel.commentLine("Review\nthis", on: quote))
-            XCTAssertEqual(comment, "% COMMENT: Review this (on “\(quote)”)")
-            var lines = current.components(separatedBy: "\n")
-            lines.insert(comment, at: source.line)
-            let edited = mark(head, lines.joined(separator: "\n"))
-            XCTAssertEqual(edited.changes.count, 1)
-            XCTAssertEqual(edited.changes.first?.removed, removed.text)
-            XCTAssertEqual(edited.changes.first?.additionLines.last, 3)
-            XCTAssertEqual(edited.text.components(separatedBy: "\n")[line], comment)
-        }
+        XCTAssertEqual(blue.file, file)
+        XCTAssertEqual(blue.line, 2)
+        let comment = try XCTUnwrap(ProjectModel.commentLine("Review\nthis", on: "words"))
+        XCTAssertEqual(comment, "% COMMENT: Review this (on “words”)")
+        var lines = current.components(separatedBy: "\n")
+        lines.insert(comment, at: blue.line)
+        let edited = mark(head, lines.joined(separator: "\n"))
+        XCTAssertEqual(edited.changes.count, 1)
+        XCTAssertEqual(edited.changes.first?.removed, "Old passage")
+        XCTAssertEqual(edited.changes.first?.additionLines.last, 3)
+        XCTAssertEqual(edited.text.components(separatedBy: "\n")[blue.line], comment)
         XCTAssertTrue(mark(head, "% COMMENT: Good\n" + head).changes.isEmpty)
     }
 

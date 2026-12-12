@@ -133,6 +133,7 @@ extension VellumView {
         clearSelection()
         onRemovalSelected?(name)
         openRemoval(name)
+        comparison.card?.focus()
     }
 
     private func removalEntries(_ button: DiffMarker) -> [RemovalCard.Entry] {
@@ -154,49 +155,62 @@ extension VellumView {
             previous.showDestination()
             return
         }
+        let restoreFocus = previous.map(removalHasFocus) == true
         dismissRemoval()
         let expanded = Set(previous?.rows.filter(\.expanded).map(\.entry.destination) ?? [])
         let card = RemovalCard(destination: name, entries: entries, label: state.label, page: button.tag, expanded: expanded)
         card.resizeCard = { [weak self] in self?.positionRemoval() }
         card.close = { [weak self] in self?.dismissRemoval() }
-        card.onComment = { [weak self] in self?.onRemovalComment?($0) }
         state.card = card
         addSubview(card)
         positionRemoval()
         card.showDestination()
+        if restoreFocus { card.focus() }
     }
 
     func dismissRemoval() {
-        comparison.card?.removeFromSuperview()
+        guard let card = comparison.card else { return }
+        if removalHasFocus(card), let window {
+            let marker = comparison.members[card.destination]
+            let visibleMarker = marker?.isHidden == false && marker?.superview === self
+            if !window.makeFirstResponder(visibleMarker ? marker : canvas) {
+                window.makeFirstResponder(canvas)
+            }
+        }
+        card.removeFromSuperview()
         comparison.card = nil
+    }
+
+    private func removalHasFocus(_ card: RemovalCard) -> Bool {
+        (window?.firstResponder as? NSView)?.isDescendant(of: card) == true
     }
 
     private func positionRemoval() {
         guard let card = comparison.card else { return }
         guard let button = comparison.members[card.destination] else { dismissRemoval(); return }
-        let width = min(card.preferredWidth, max(80, visibleSize.width - 16))
-        let size = card.measure(width: width, maxHeight: min(max(90, visibleSize.height * 0.6), visibleSize.height - 16), dark: dark)
         let marker = button.frame
-        let left = marker.minX - size.width - 9
+        let visible = visibleSize
+        let width = min(card.preferredWidth, max(80, visible.width - 16))
+        let maxHeight = min(max(90, visible.height * 0.6), visible.height - 16)
+        let left = marker.minX - width - 9
         let right = marker.maxX + 9
-        let yBeside = marker.midY - size.height / 2
+        let fitsRight = right + width <= visible.width - 8
+        let size: CGSize
         let x: CGFloat
         let y: CGFloat
-        if marker.midX <= visibleSize.width / 2, right + size.width <= visibleSize.width - 8 {
-            x = right
-            y = yBeside
-        } else if left >= 8 {
-            x = left
-            y = yBeside
-        } else if right + size.width <= visibleSize.width - 8 {
-            x = right
-            y = yBeside
+        if left >= 8 || fitsRight {
+            size = card.measure(width: width, maxHeight: maxHeight)
+            x = fitsRight && (left < 8 || marker.midX <= visible.width / 2) ? right : left
+            y = marker.midY - size.height / 2
         } else {
-            x = marker.midX - size.width / 2
-            y = marker.maxY + size.height + 16 <= visibleSize.height ? marker.maxY + 9 : marker.minY - size.height - 9
+            let below = visible.height - marker.maxY - 17
+            let above = marker.minY - 17
+            size = card.measure(width: width, maxHeight: min(maxHeight, max(above, below)))
+            x = marker.midX - width / 2
+            y = size.height <= below || below >= above ? marker.maxY + 9 : marker.minY - size.height - 9
         }
-        card.frame = CGRect(x: min(max(x, 8), max(8, visibleSize.width - size.width - 8)),
-                            y: min(max(y, 8), max(8, visibleSize.height - size.height - 8)),
+        card.frame = CGRect(x: min(max(x, 8), max(8, visible.width - size.width - 8)),
+                            y: min(max(y, 8), max(8, visible.height - size.height - 8)),
                             width: size.width, height: size.height)
     }
 }

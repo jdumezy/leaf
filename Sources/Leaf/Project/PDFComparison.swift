@@ -17,12 +17,6 @@ final class PDFComparison {
 
         /// The PDF supplies opaque IDs only. Resolve files exclusively from the
         /// project's real buffers, never a path embedded in a PDF or a staged copy.
-        func removalAnchor(_ name: String) -> PDFTextAnchor? {
-            guard let (file, change) = changes.first(where: { $0.change.destination == name }),
-                  let text = change.removed else { return nil }
-            return PDFTextAnchor(start: nil, text: text, source: .init(file: file, line: change.line))
-        }
-
         func additionSource(_ span: String) -> PDFTextAnchor.Source? {
             guard let dot = span.lastIndex(of: "."), let token = Int(span[span.index(after: dot)...]),
                   let (file, change) = changes.first(where: { $0.change.destination == span[..<dot] }),

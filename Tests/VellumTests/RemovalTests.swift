@@ -82,7 +82,7 @@ final class RemovalTests: XCTestCase {
         XCTAssertEqual(margin.maxX, 143)
     }
 
-    func testGroupedCardKeepsIndividualActionsAndDestinations() throws {
+    func testGroupedCardKeepsIndividualExpansionAndDestinations() throws {
         let second = "leaf.test.1"
         let lines = (0..<5).map { ("Old line \($0)", CGPoint(x: 100, y: 680 - CGFloat($0) * 22)) }
         let data = Fixtures.makePDF(pages: [[("Changes share this paragraph", point)], lines, [("Second removal", point)]])
@@ -112,19 +112,22 @@ final class RemovalTests: XCTestCase {
         XCTAssertEqual(card.rows.map(\.entry.destination), [anchorID, second])
         XCTAssertEqual(card.rows.map(\.ink.shownLines), [3, 1])
         let expand = try XCTUnwrap(card.rows[0].subviews.compactMap { $0 as? NSButton }.first { $0.title == "Expand" })
+        XCTAssertFalse(expand.isHidden)
+        XCTAssertTrue(card.rows[1].subviews.compactMap { $0 as? NSButton }.allSatisfy(\.isHidden))
         expand.performClick(nil)
         XCTAssertEqual(card.rows.map(\.ink.shownLines), [5, 1])
         XCTAssertTrue(view.revealChange(second))
         XCTAssertTrue(view.comparison.card === card)
         XCTAssertEqual(card.destination, second)
-        var comments: [String] = []
-        view.onRemovalComment = { comments.append($0) }
-        for row in card.rows {
-            let comment = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Comment" })
-            comment.performClick(nil)
-        }
-        XCTAssertEqual(comments, [anchorID, second])
+        XCTAssertFalse(card.frame.intersects(button.frame))
         button.performClick(nil)
+        XCTAssertNil(view.comparison.card)
+        button.performClick(nil)
+        let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                    timestamp: 0, windowNumber: 0, context: nil,
+                                                    characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+                                                    isARepeat: false, keyCode: 53))
+        view.keyDown(with: escape)
         XCTAssertNil(view.comparison.card)
     }
 
@@ -157,10 +160,6 @@ final class RemovalTests: XCTestCase {
         XCTAssertTrue(view.revealChange(anchorID))
         spin { view.comparison.card?.rows.first?.ink.lines.count == 2 }
         XCTAssertEqual(view.comparison.card?.rows.first?.ink.lines.count, 2)
-        var comment: String?
-        view.onRemovalComment = { comment = $0 }
-        view.comparison.card?.rows.first?.onComment?(anchorID)
-        XCTAssertEqual(comment, anchorID)
         // A newly shipped appendix must refresh the open card even when
         // the visible page has the very same fingerprint.
         let replacement = VellumDocument(pages: [visible, cuts[0]], pdf: pdf)

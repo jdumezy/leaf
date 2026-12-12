@@ -49,7 +49,6 @@ public final class VellumView: NSView {
     /// The Find menu reached the PDF (⌘F, ⌘G, ⇧⌘G): the NSTextFinder action tag.
     public var onFindRequest: ((NSTextFinder.Action) -> Void)?
     public var onRemovalSelected: ((String) -> Void)?
-    public var onRemovalComment: ((String) -> Void)?
     let comparison = DiffState()
     var findResults: [FindResult] = []
     var findCurrent: Int?
@@ -385,6 +384,14 @@ public final class VellumView: NSView {
         CATransaction.commit()
         if selectionKept { drawSelection() }
         updateRenders()
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, comparison.card != nil {
+            dismissRemoval()
+        } else {
+            super.keyDown(with: event)
+        }
     }
 
     public override func layout() {
