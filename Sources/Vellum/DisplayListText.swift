@@ -7,7 +7,6 @@ import Foundation
 enum DisplayListText {
     static func text(of list: DisplayList) -> PageText {
         var raw: [RawGlyph] = []
-        var sources: [(Int, Int)] = []
         var breaks = Set<Int>()
         for line in list.lines {
             for i in line.ops.clamped(to: 0..<list.ops.count) {
@@ -20,18 +19,15 @@ enum DisplayListText {
                     let (advance, ascent, descent) = metrics(font, glyph: g)
                     let rect = CGRect(x: p.x, y: p.y + descent, width: advance, height: ascent - descent)
                     raw.append(RawGlyph(text: k < parts.count ? parts[k] : "", rect: rect.applying(t), origin: p.applying(t),
-                                        end: CGPoint(x: p.x + advance, y: p.y).applying(t), size: font.size * scale))
-                    sources.append((line.file, line.line))
+                                        end: CGPoint(x: p.x + advance, y: p.y).applying(t), size: font.size * scale,
+                                        source: line.file == 0xFFFF ? nil : (line.file, line.line)))
                 }
             }
             if !raw.isEmpty { breaks.insert(raw.count - 1) }
         }
-        var glyphs = TextScanner.assemble(raw, breaks: breaks)
-        // `assemble` drops whitespace glyphs; display lists have none (TeX glue is not a glyph).
-        if glyphs.count == sources.count {
-            for i in glyphs.indices { glyphs[i].source = sources[i] }
-        }
-        return PageText(glyphs: glyphs)
+        // Each glyph keeps its line's source through `assemble`, which drops glyphs that map to
+        // spaces (a ~ or a font's space glyph): matching counts afterwards lost every source on such a page.
+        return PageText(glyphs: TextScanner.assemble(raw, breaks: breaks))
     }
 
     static func metrics(_ font: FontTable.Font, glyph: UInt16) -> (CGFloat, CGFloat, CGFloat) {

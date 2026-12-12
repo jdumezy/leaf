@@ -186,8 +186,10 @@ final class LeafTextView: NSTextView {
         chars.location = max(0, chars.location - reach)
         chars.length = min(text.length, NSMaxRange(chars) + reach) - chars.location
         let cursor = selectedRange().location
-        let other = NSColor.systemYellow.withAlphaComponent(0.32)
-        let current = NSColor.systemOrange.withAlphaComponent(0.55)
+        // The find indicator's yellow (as for a jump from the PDF): solid on the match at the
+        // cursor, pale on the others.
+        let other = NSColor.findHighlightColor.withAlphaComponent(0.3)
+        let current = NSColor.findHighlightColor.withAlphaComponent(0.8)
         var search = chars
         while search.length > 0 {
             let match = text.range(of: pattern, options: .literal, range: search)

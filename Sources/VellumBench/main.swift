@@ -13,6 +13,8 @@ let usage = """
       dl <pdf> <page> <outdir> [dilation]    a display list built from a PDF page against the page
       sprigdl <ldl> <ldf> <pdf> <page> [outdir]   a display list written by the engine against its PDF page
       gate <manifest> [--mean X] [--off Y] [--png DIR]   every page of an engine page check (JSON lines)
+      sources <ldl> <ldf> <root>             each typeset line's source file and line, and whether its words are there
+      synccheck <pdf> <page>                 a double-click on each line, through synctex edit, checked against the source
 
     Benchmarks (an 800×1000 pt view at 2× without a window)
       pages <pdf>                            render and text extraction per page
@@ -36,6 +38,8 @@ case "reading": reading(args)
 case "dl": displayListFromPDF(args)
 case "sprigdl": engineDisplayList(args)
 case "gate": gate(args)
+case "sources": sources(args)
+case "synccheck": synccheck(args)
 case "pages": pages(args)
 case "firstpaint": firstPaint(args)
 case "live": live(args)

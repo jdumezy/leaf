@@ -230,3 +230,79 @@ func gate(_ args: [String]) {
     }
     exit(failed > 0 ? 1 : 0)
 }
+
+/// The source position the engine recorded for each line of a display list, checked against the
+/// source: "ok" when the line's first long word is on that line, else where it actually is.
+func sources(_ args: [String]) {
+    let fonts = try! FontTable(data: readData(args[3]))
+    let list = try! DisplayList(data: readData(args[2]), fonts: fonts)
+    let root = URL(fileURLWithPath: args[4])
+    let text = SourcePage(list: list, number: 1).text
+    var cache: [String: [String]] = [:]
+    func lines(_ path: String) -> [String] {
+        if let l = cache[path] { return l }
+        let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)
+        let l = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").components(separatedBy: "\n")
+        cache[path] = l
+        return l
+    }
+    var ok = 0, bad = 0
+    for line in text.lines {
+        let s = text.string(line.range)
+        guard let src = text.glyphs[line.range.lowerBound...].first(where: { $0.source != nil })?.source,
+              fonts.files.indices.contains(src.file) else { print("  -      | \(s.prefix(70))"); continue }
+        let file = fonts.files[src.file]
+        let words = s.split(whereSeparator: { !$0.isLetter }).map(String.init).filter { $0.count >= 5 }
+        guard let word = words.first else { continue }
+        let source = lines(file)
+        let at = source.indices.filter { source[$0].contains(word) }.map { $0 + 1 }
+        let verdict = at.contains(src.line) ? "ok" : "BAD, \(word) is on \(at.prefix(4).map(String.init).joined(separator: ","))"
+        if at.contains(src.line) { ok += 1 } else { bad += 1 }
+        print("\((file as NSString).lastPathComponent):\(src.line) \(verdict) | \(s.prefix(60))")
+    }
+    print("ok \(ok), bad \(bad)")
+}
+
+/// Each line's first long word, clicked as VellumView.sourceClick does (PDF points from the
+/// page's top-left), sent to `synctex edit`: is the word on the line it returns, or near it?
+func synccheck(_ args: [String]) {
+    let pdf = URL(fileURLWithPath: args[2]).standardizedFileURL
+    let number = Int(args[3])!
+    let page = open(pdf.path).pages[number - 1]
+    let text = page.text
+    let media = page.mediaBox
+    var exact = 0, near = 0, bad = 0
+    for line in text.lines {
+        guard let k = line.range.first(where: { i in
+            let w = text.wordRange(around: i)
+            return text.string(w).count >= 6 && text.string(w).allSatisfy(\.isLetter)
+        }) else { continue }
+        let w = text.wordRange(around: k)
+        let word = text.string(w)
+        let r = text.glyphs[k].rect
+        let x = r.midX - media.minX, y = media.maxY - r.midY
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/Library/TeX/texbin/synctex")
+        p.arguments = ["edit", "-o", "\(number):\(x):\(y):\(pdf.path)"]
+        p.currentDirectoryURL = pdf.deletingLastPathComponent()
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        try! p.run()
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        var input: String?, ln: Int?
+        for l in out.split(separator: "\n") {
+            if l.hasPrefix("Input:"), input == nil { input = String(l.dropFirst(6)) }
+            if l.hasPrefix("Line:"), ln == nil { ln = Int(l.dropFirst(5)) }
+        }
+        guard let input, let ln else { print("no answer | \(word)"); bad += 1; continue }
+        let src = ((try? String(contentsOfFile: input, encoding: .utf8)) ?? "").components(separatedBy: "\n")
+        let at = src.indices.filter { src[$0].contains(word) }.map { $0 + 1 }
+        let d = at.map { abs($0 - ln) }.min() ?? 9999
+        let v = d == 0 ? "ok" : d <= 3 ? "near (\(d))" : "BAD (word on \(at.prefix(3)))"
+        if d == 0 { exact += 1 } else if d <= 3 { near += 1 } else { bad += 1 }
+        print("\((input as NSString).lastPathComponent):\(ln) \(v) | \(word) | \(text.string(line.range).prefix(50))")
+    }
+    print("exact \(exact), within 3 lines \(near), wrong \(bad)")
+}

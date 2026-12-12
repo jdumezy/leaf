@@ -20,6 +20,7 @@ struct RawGlyph {
     var origin: CGPoint       // baseline start, page space
     var end: CGPoint          // baseline end (origin + advance)
     var size: CGFloat         // font size in page space
+    var source: (file: Int, line: Int)? = nil   // display lists: the line's source position
 }
 
 final class TextScanner {
@@ -302,7 +303,9 @@ final class TextScanner {
                     out[out.count - 1].spaceAfter = true
                 }
             }
-            out.append(TextGlyph(text: g.text, rect: g.rect))
+            var glyph = TextGlyph(text: g.text, rect: g.rect)
+            glyph.source = g.source
+            out.append(glyph)
             prev = g
         }
         return out

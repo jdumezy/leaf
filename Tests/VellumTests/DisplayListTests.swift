@@ -2,6 +2,20 @@ import XCTest
 @testable import Vellum
 
 final class DisplayListTests: XCTestCase {
+    /// A glyph that maps to a space (a ~, a font's space) is dropped from the text: the other
+    /// glyphs keep their source lines. Matching counts afterwards used to drop them all, and a
+    /// double-click on such a live page fell back to SyncTeX on the last full build.
+    func testSourcesSurviveSpaceGlyphs() {
+        func raw(_ t: String, x: CGFloat, line: Int) -> RawGlyph {
+            RawGlyph(text: t, rect: CGRect(x: x, y: 0, width: 5, height: 8), origin: CGPoint(x: x, y: 0),
+                     end: CGPoint(x: x + 5, y: 0), size: 10, source: (0, line))
+        }
+        let glyphs = TextScanner.assemble([raw("a", x: 0, line: 12), raw(" ", x: 5, line: 12), raw("b", x: 10, line: 13)],
+                                          breaks: [])
+        XCTAssertEqual(glyphs.map(\.text), ["a", "b"])
+        XCTAssertEqual(glyphs.map { $0.source?.line }, [12, 13])
+    }
+
     static let fontDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vellum-test-fonts")
 
     /// A display list of a fixture's page, with source lines numbered 1, 2, 3… and the file "main.tex".
