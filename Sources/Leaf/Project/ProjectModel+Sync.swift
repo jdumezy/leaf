@@ -27,8 +27,7 @@ extension ProjectModel {
         guard let pdf = compiler.pdfURL else { return }
         let note = note.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
         guard !note.isEmpty else { return }
-        var quote = anchor.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-        if quote.count > 50 { quote = String(quote.prefix(47)) + "…" }
+        let quote = Self.commentQuote(anchor.text)
         let line = quote.isEmpty ? "% COMMENT: \(note)" : "% COMMENT: \(note) (on “\(quote)”)"
         DispatchQueue.global(qos: .userInitiated).async {
             let result = SyncTeX.backward(pdf: pdf, page: anchor.page, x: anchor.x, y: anchor.y)
@@ -41,6 +40,23 @@ extension ProjectModel {
                 self.reveal(file: file, line: sourceLine, insertAbove: line)
             }
         }
+    }
+
+    /// The commented text as quoted in the % COMMENT line: whole if short, else its first and
+    /// last words around an ellipsis, so the comment shows where the text it is about ends.
+    static func commentQuote(_ text: String, side: Int = 30) -> String {
+        let flat = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard flat.count > 2 * side + 5 else { return flat }
+        // At word boundaries, unless one word is longer than a side.
+        var head = String(flat.prefix(side))
+        if let cut = head.lastIndex(of: " "), flat[flat.index(flat.startIndex, offsetBy: side)] != " " {
+            head = String(head[..<cut])
+        }
+        var tail = String(flat.suffix(side))
+        if let cut = tail.firstIndex(of: " "), flat[flat.index(flat.endIndex, offsetBy: -side - 1)] != " " {
+            tail = String(tail[tail.index(after: cut)...])
+        }
+        return head.trimmingCharacters(in: .whitespaces) + " … " + tail.trimmingCharacters(in: .whitespaces)
     }
 
     /// Double-click (or ⌘-click) in the PDF: jump to the source line SyncTeX names, and onto the
