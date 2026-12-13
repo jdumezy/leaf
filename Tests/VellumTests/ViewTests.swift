@@ -180,9 +180,77 @@ final class ViewTests: XCTestCase {
         // A live update of another page keeps the selection; of its page clears it.
         let edit = try Fixtures.data(Fixtures.articleEdit)
         var done: Bool?
+        view.apply(page: 2, data: edit) { done = $0 }
+        spin { done != nil }
+        XCTAssertEqual(selection?.text, "Fixture")
+        XCTAssertNotNil(rect)
+        done = nil
         view.apply(page: 1, data: edit) { done = $0 }
         spin { done != nil }
         XCTAssertNil(selection)
+        XCTAssertNil(rect)
+    }
+
+    func testSelectionBubbleTracksVisibleInkAndClearsOnMouseDown() throws {
+        let view = makeView(height: 300)
+        let data = Fixtures.makePDF(pages: [[("First", CGPoint(x: 70, y: 720)),
+                                            ("Last", CGPoint(x: 70, y: 110))], []])
+        loadSync(view, data)
+        var rect: CGRect?
+        var text: String?
+        view.onSelectionRect = { rect = $0 }
+        view.onSelection = { text = $0?.text }
+        view.select(page: 0, range: 0..<9)
+        let top = try XCTUnwrap(rect)
+        view.setZoom(view.zoom * 1.2, at: .zero)
+        XCTAssertGreaterThan(try XCTUnwrap(rect).width, top.width)
+        view.fitToWidth()
+        view.scroll(to: CGPoint(x: 0, y: 400))
+        XCTAssertNil(rect)
+        XCTAssertNotNil(text)
+        view.scroll(to: CGPoint(x: 0, y: 750))
+        XCTAssertNotEqual(try XCTUnwrap(rect), top)
+        for y in [view.pageFrames[0].maxY - 5, view.pageFrames[0].maxY + 4] {
+            view.select(page: 0, range: 5..<9)
+            XCTAssertNotNil(rect)
+            view.beginSelection(at: CGPoint(x: 10, y: y))
+            XCTAssertNil(rect)
+            XCTAssertNil(text)
+            view.endSelection()
+            XCTAssertNil(rect)
+        }
+    }
+
+    func testSelectionInvalidationOnFocusEscapeModesAndReplacement() throws {
+        let (view, data) = try loaded(Fixtures.article)
+        let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53))
+        var rect: CGRect?
+        var selection: VellumSelection?
+        view.onSelectionRect = { rect = $0 }
+        view.onSelection = { selection = $0 }
+        let actions: [() -> Void] = [
+            { view.keyDown(with: escape) }, { _ = view.canvas.resignFirstResponder() },
+            { view.dark.toggle() }, { loadSync(view, data) }, { view.setReadingMode(true) }
+        ]
+        for action in actions {
+            view.select(page: 0, range: 0..<7)
+            XCTAssertNotNil(rect)
+            XCTAssertNotNil(selection)
+            action()
+            XCTAssertNil(rect)
+            XCTAssertNil(selection)
+            XCTAssertNil(view.selectedText)
+        }
+    }
+
+    func testVisibleForwardTargetDoesNotScroll() throws {
+        let (view, _) = try loaded(Fixtures.article)
+        view.scroll(to: CGPoint(x: 0, y: 160))
+        let before = view.visibleArea
+        view.reveal(page: 1, rectFromTop: CGRect(x: 100, y: 440, width: 25, height: 10))
+        XCTAssertEqual(view.visibleArea, before)
     }
 
     func testRevealScrollsToTheTarget() throws {
@@ -208,6 +276,11 @@ final class ViewTests: XCTestCase {
         let (j, p) = try XCTUnwrap(view.pagePoint(CGPoint(x: f.midX, y: f.midY)))
         XCTAssertEqual(j, i)
         XCTAssertTrue(view.pages[i].geometry.crop.insetBy(dx: -1, dy: -1).contains(p))
+        let page = view.pages[i]
+        let box = page.source.mediaBox
+        let target = CGRect(x: p.x - box.minX, y: box.maxY - p.y, width: 8, height: 8)
+        view.reveal(page: page.sourceIndex + 1, rectFromTop: target)
+        XCTAssertTrue(view.visibleArea.contains(CGPoint(x: f.midX, y: f.midY)))
         view.setReadingMode(false)
         spin { view.pages.count == count }
         XCTAssertEqual(view.pages.count, count)

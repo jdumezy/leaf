@@ -62,7 +62,12 @@ public final class VellumView: NSView {
     public internal(set) var fitsWidth = true
     public private(set) var readingMode = false
     public var dark = false {
-        didSet { if dark != oldValue { appearanceChanged() } }
+        didSet {
+            if dark != oldValue {
+                clearSelection()
+                appearanceChanged()
+            }
+        }
     }
     public static let minZoom: CGFloat = 0.1, maxZoom: CGFloat = 10
 
@@ -160,6 +165,12 @@ public final class VellumView: NSView {
     var visibleArea: CGRect {
         if let sizeOverride { return CGRect(origin: scrollView.contentView.bounds.origin, size: sizeOverride) }
         return scrollView.contentView.bounds
+    }
+
+    /// Wait for already queued loads, reading-mode changes and live patches
+    /// to be installed before taking a snapshot for a source jump.
+    public func afterPageUpdates(_ action: @escaping () -> Void) {
+        modelQueue.async { DispatchQueue.main.async { action() } }
     }
 
     // MARK: Loading
@@ -332,6 +343,7 @@ public final class VellumView: NSView {
 
     public func setReadingMode(_ on: Bool) {
         guard on != readingMode else { return }
+        clearSelection()
         readingMode = on
         modelQueue.async { [weak self] in
             guard let self else { return }
@@ -359,12 +371,13 @@ public final class VellumView: NSView {
         let old = pages
         // The selection stays when none of its pages changed.
         let selected = selectionRanges().map(\.0)
-        let selectionKept = !selected.isEmpty && old.count == display.count
-            && selected.allSatisfy { old[$0].key == display[$0].key }
+        let selectionKept = !modeChange && !selected.isEmpty && selected.allSatisfy {
+            display.indices.contains($0) && old[$0].source === display[$0].source && old[$0].key == display[$0].key
+        }
         document = doc
         pages = display
         if refit || !hadPages { fitsWidth = true }
-        if !selectionKept { clearSelection(notify: true) }
+        if !selectionKept { clearSelection() }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -392,13 +405,14 @@ public final class VellumView: NSView {
             scroll(to: .zero)
         }
         CATransaction.commit()
-        if selectionKept { drawSelection() }
         updateRenders()
     }
 
     public override func keyDown(with event: NSEvent) {
         if event.keyCode == 53, comparison.card != nil {
             dismissRemoval()
+        } else if event.keyCode == 53, hasSelection {
+            clearSelection()
         } else {
             super.keyDown(with: event)
         }
@@ -424,6 +438,20 @@ public final class VellumView: NSView {
         relayout()
         updateRenders()
     }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+            clearSelection()
+        }
+        super.viewWillMove(toWindow: newWindow)
+        if let newWindow {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowResigned),
+                                                   name: NSWindow.didResignKeyNotification, object: newWindow)
+        }
+    }
+
+    @objc private func windowResigned() { clearSelection() }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()

@@ -14,15 +14,18 @@ extension VellumView {
                           width: target.width, height: target.height)
         let candidates = pages.indices.filter { pages[$0].sourceIndex == page - 1 }
         guard let first = candidates.first else { return }
-        let i = candidates.first { pages[$0].geometry.crop.insetBy(dx: -4, dy: -4).contains(rect.origin) } ?? first
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let i = candidates.first { pages[$0].geometry.crop.contains(center) } ?? first
         let docRect = documentRect(rect, page: i)
         let top = documentRect(CGRect(x: rect.minX, y: rect.maxY + 80, width: 1, height: 1), page: i)
         var origin = visibleArea.origin
-        origin.y = max(0, min(top.minY, columns.size.height - visibleSize.height))
+        if docRect.minY < origin.y || docRect.maxY > origin.y + visibleSize.height {
+            origin.y = max(0, min(max(top.minY, docRect.maxY - visibleSize.height), columns.size.height - visibleSize.height))
+        }
         if docRect.minX < origin.x || docRect.maxX > origin.x + visibleSize.width {
             origin.x = max(0, docRect.midX - visibleSize.width / 2)
         }
-        scroll(to: origin)
+        if origin != visibleArea.origin { scroll(to: origin) }
         pageLayers[i].flashHighlight(docRect.offsetBy(dx: -columns.frames[i].minX, dy: -columns.frames[i].minY))
     }
 
@@ -65,7 +68,7 @@ extension VellumView {
     }
 
     func beginSelection(at p: CGPoint) {
-        clearSelection(notify: false)
+        clearSelection()
         selectionAnchor = caret(at: p)
         selectionHead = selectionAnchor
     }
@@ -97,15 +100,16 @@ extension VellumView {
         endSelection()
     }
 
-    public func clearSelection(notify: Bool = true) {
-        let had = hasSelection
+    public func clearSelection() {
+        guard selectionAnchor != nil || selectionHead != nil else { return }
         selectionAnchor = nil
         selectionHead = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for layer in pageLayers { layer.setSelection([]) }
         CATransaction.commit()
-        if notify, had { onSelection?(nil); onSelectionRect?(nil) }
+        onSelection?(nil)
+        onSelectionRect?(nil)
     }
 
     /// Ordered selection ranges: (display page, glyph range).
@@ -164,14 +168,19 @@ extension VellumView {
 
     func reportSelectionRect() {
         guard onSelectionRect != nil else { return }
-        guard hasSelection, let last = selectionRanges().last(where: { !$0.1.isEmpty }),
-              let rect = pages[last.0].source.text.rects(last.1, within: crop(last.0)).last else {
-            if selectionAnchor == nil { onSelectionRect?(nil) }
-            return
+        // A multi-line selection may extend past either edge of the viewport.
+        // Anchor to the last visible ink, never clamp an off-screen line to the edge.
+        let visible = visibleArea
+        for (page, range) in selectionRanges().reversed() where columns.frames[page].intersects(visible) {
+            for rect in pages[page].source.text.rects(range, within: crop(page)).reversed() {
+                let clipped = documentRect(rect, page: page).intersection(visible)
+                if !clipped.isEmpty {
+                    onSelectionRect?(convert(clipped, from: canvas))
+                    return
+                }
+            }
         }
-        let inCanvas = documentRect(rect, page: last.0)
-        let inSelf = convert(inCanvas, from: canvas)
-        onSelectionRect?(inSelf.intersects(bounds) ? inSelf : nil)
+        onSelectionRect?(nil)
     }
 
     // MARK: Clicks
@@ -185,7 +194,7 @@ extension VellumView {
                               y: size.height - (p.y - frame.minY) * size.height / frame.height)
         let point = display.applying(page.geometry.displayToPage)
         let click = page.source.sourceClick(page: page.sourceIndex, at: point, within: page.geometry.crop)
-        clearSelection(notify: true)
+        clearSelection()
         onSourceClick?(click)
     }
 

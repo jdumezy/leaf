@@ -17,6 +17,13 @@ public final class SourcePage: @unchecked Sendable {
     public let origin: PageOrigin
     /// The display list paired with a complete live PDF, used for source lookup only.
     let glyphPage: SourcePage?
+    /// A complete live PDF can have a companion display list. A retained
+    /// page from an earlier generation may have different text or geometry.
+    public var forwardPage: SourcePage {
+        if case .live = origin, let glyphPage, glyphPage.origin == origin { return glyphPage }
+        return self
+    }
+
     public let document: CGPDFDocument?
     /// 1-based number of the page in `document`.
     public let number: Int

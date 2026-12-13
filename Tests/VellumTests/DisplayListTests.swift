@@ -58,6 +58,7 @@ final class DisplayListTests: XCTestCase {
         let doc = try XCTUnwrap(VellumDocument(data: data, origin: .live(9), glyphPages: maps))
         maps.removeAll() // the old client releases its session
         let page = doc.pages[0]
+        XCTAssertTrue(page.forwardPage.list === list)
         let index = try XCTUnwrap(glyphIndex(of: "Fixture", in: page.text))
         let rect = page.text.glyphs[index].rect
         let point = CGPoint(x: rect.midX, y: rect.midY)
@@ -71,6 +72,7 @@ final class DisplayListTests: XCTestCase {
         let changed = Fixtures.makePDF(pages: [[("Unrelated", point)]])
         let old = SourcePage(list: list, number: 1, generation: 9)
         let next = try XCTUnwrap(VellumDocument(data: changed, origin: .live(10), glyphPages: [1: old]))
+        XCTAssertTrue(next.pages[0].forwardPage === next.pages[0])
         XCTAssertNil(next.pages[0].sourceClick(page: 0, at: point).sourceLine)
     }
 

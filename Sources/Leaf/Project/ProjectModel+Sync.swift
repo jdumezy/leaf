@@ -17,16 +17,67 @@ extension ProjectModel {
             markdownSync = RevealRequest(file: buffer.url, line: caretLine)
             return
         }
-        guard let pdf = syncPDF else { return }
-        let ns = buffer.text as NSString
-        let caret = min(buffer.selectedRange.location, ns.length)
-        let line = ns.substring(to: caret).components(separatedBy: "\n").count - 1
-        let lineStart = ns.lineRange(for: NSRange(location: caret, length: 0)).location
-        let file = syncInput(buffer.url), current = document
+        let caret = ForwardSource.position(buffer.text, offset: buffer.selectedRange.location)
+        let request = RevealRequest(file: buffer.url, line: caret.line, column: caret.column)
+        guard displayedPDF != nil else {
+            logForward(request, origin: nil, result: nil)
+            return
+        }
         if layout == .tex { layout = .split }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let target = SyncTeX.forward(pdf: pdf, file: file, line: line, column: caret - lineStart)
-            DispatchQueue.main.async { if self.document === current, let target { self.pdfSyncTarget = target } }
+        // Consume this only after queued page updates have been installed.
+        document.forwardRequest = request
+    }
+
+    private func logForward(_ request: RevealRequest, origin: PageOrigin?, result: ForwardResolver.Result?) {
+        let location = "\(LeafLog.name(request.file)):\(request.line + 1):\(request.column + 1)"
+        LeafLog.event("source→PDF input=\(location.debugDescription) source=\(origin.map { String(describing: $0) } ?? "none") " +
+                      "display=\(displayedPDF?.generation ?? -1) method=\(result?.method ?? "unresolved") " +
+                      "page=\(result?.target.page ?? 0) found=\(result?.matched == true)")
+    }
+
+    func resolveForward(_ request: RevealRequest, in view: VellumView, shown: DisplayedPDF) {
+        let current = document
+        view.afterPageUpdates { [weak self, weak view] in
+            guard let self, let view, self.document === current, self.displayedPDF == shown,
+                  current.forwardRequest?.id == request.id else { return }
+            guard let snapshot = view.document, let main = self.mainFile,
+                  let buffer = self.currentBuffer, buffer.url == request.file else {
+                current.forwardRequest = nil
+                self.logForward(request, origin: shown.origin, result: nil)
+                return
+            }
+            let text = buffer.text, input = self.syncInput(request.file), pdf = self.syncPDF
+            let build = self.compiler.pdfGeneration, running = self.compiler.isRunning
+            DispatchQueue.global(qos: .userInitiated).async { [weak view] in
+                let resolver = ForwardResolver(pages: snapshot.pages, main: main, file: request.file)
+                let result = resolver.resolve(ForwardSource(text), line: request.line, column: request.column) { line, col in
+                    guard let pdf else { return nil }
+                    let guess = SyncTeX.checked(origin: shown.origin, pdf: pdf, shown: shown, build: build, running: running) {
+                        SyncTeX.forward(pdf: pdf, file: input, line: line, column: col)
+                    }.hint
+                    // A built document can already contain individual live patches.
+                    guard let guess, snapshot.pages.indices.contains(guess.page - 1),
+                          snapshot.pages[guess.page - 1].origin == shown.origin else { return nil }
+                    return guess
+                }
+                DispatchQueue.main.async { [weak view] in
+                    guard let view, self.document === current, self.displayedPDF == shown,
+                          current.forwardRequest?.id == request.id else { return }
+                    guard view.document === snapshot else {
+                        self.resolveForward(request, in: view, shown: shown)
+                        return
+                    }
+                    current.forwardRequest = nil
+                    guard self.currentBuffer === buffer else { return }
+                    let origin = result.map { snapshot.pages[$0.target.page - 1].origin } ?? shown.origin
+                    self.logForward(request, origin: origin, result: result)
+                    guard let result else {
+                        self.flash("Couldn’t locate this line in the displayed PDF.")
+                        return
+                    }
+                    view.reveal(page: result.target.page, rectFromTop: result.target.rect)
+                }
+            }
         }
     }
 

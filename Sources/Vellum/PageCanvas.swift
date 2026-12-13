@@ -22,6 +22,12 @@ final class PageCanvas: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        owner?.clearSelection()
+        return true
+    }
+
     /// ⌘F, ⌘G and ⇧⌘G while the PDF has the focus (NSResponder's own version does nothing).
     override func performTextFinderAction(_ sender: Any?) {
         owner?.performTextFinderAction(sender)

@@ -131,6 +131,34 @@ final class DocumentTests: XCTestCase {
         XCTAssertNotEqual(empty, Compiler.References(in: root))
     }
 
+    @MainActor func testForwardRequestBelongsToTheActiveDocument() throws {
+        let model = ProjectModel(root: root)
+        defer { model.closeProject() }
+        let first = try write("main.tex", body)
+        let second = try write("other.tex", body + "\\input{chap/body}")
+        let chapter = try write("chap/body.tex", "% hidden\n🌱 word")
+        model.tree = .scan(root)
+        model.updateDocuments(MainFile(tree: model.tree))
+        model.select(chapter)
+        XCTAssertEqual(model.mainFile, second)
+        model.show(root.appendingPathComponent("live.pdf"), origin: .live(42))
+        model.currentBuffer?.selectedRange = NSRange(location: 12, length: 0)
+        model.layout = .pdf
+        model.syncToPDF()
+        XCTAssertEqual(model.layout, .pdf)
+        let previous = model.document
+        let request = try XCTUnwrap(previous.forwardRequest)
+        XCTAssertEqual(request.file, chapter)
+        XCTAssertEqual(request.line, 1)
+        XCTAssertEqual(request.column, 3)
+        model.layout = .tex
+        model.syncToPDF()
+        XCTAssertEqual(model.layout, .split)
+        model.select(first)
+        XCTAssertNil(previous.forwardRequest)
+        XCTAssertNil(model.document.forwardRequest)
+    }
+
     @MainActor func testSwitchKeepsEachDocumentsStateAndIgnoresUnrelatedChanges() throws {
         // Populate after opening so the test doesn't need a TeX installation.
         let model = ProjectModel(root: root)

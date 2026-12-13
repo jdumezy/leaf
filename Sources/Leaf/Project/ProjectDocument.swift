@@ -10,6 +10,7 @@ final class ProjectDocument {
     let live: Sprig
     var outline: [OutlineItem] = []
     var displayedPDF: ProjectModel.DisplayedPDF?
+    var forwardRequest: RevealRequest?
     var lastShownBuild = -1
     var engineChoice: Compiler.EngineChoice?
     @ObservationIgnored var position: VellumView.Position?
@@ -25,6 +26,7 @@ final class ProjectDocument {
     }
 
     func close() {
+        forwardRequest = nil
         compiler.stop()
         live.stop()
         comparison.close()

@@ -29,6 +29,11 @@ extension VellumView {
             layer.place(columns.frames[i])
         }
         CATransaction.commit()
+        // The highlight path is in layer points and does not scale with its frame.
+        if hasSelection {
+            drawSelection()
+            reportSelectionRect()
+        }
     }
 
     func scroll(to origin: CGPoint) {
@@ -76,6 +81,7 @@ extension VellumView {
 
     /// Fit-to-width follows the pane live: the current images are scaled until the sharp ones arrive.
     func sizeChanged() {
+        defer { if hasSelection { reportSelectionRect() } }
         let width = visibleSize.width
         guard abs(width - lastWidth) > 0.25 else { updateRenders(); return }
         lastWidth = width

@@ -119,12 +119,19 @@ final class PDFComparison {
         let (file, change) = changes[index]
         if model.layout != .split { model.layout = .split }
         model.reveal(file: file, line: change.line, column: change.column)
-        let sync = model.syncPDF
+        let sync = model.syncPDF, shown = model.displayedPDF
+        let build = model.compiler.pdfGeneration, running = model.compiler.isRunning
         let input = model.syncInput(file)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let fallback = sync.flatMap { SyncTeX.forward(pdf: $0, file: input, line: change.line, column: change.column) }
+            let fallback = sync.flatMap { pdf -> PDFSyncTarget? in
+                guard let shown else { return nil }
+                return SyncTeX.checked(origin: shown.origin, pdf: pdf, shown: shown, build: build, running: running) {
+                    SyncTeX.forward(pdf: pdf, file: input, line: change.line, column: change.column)
+                }.hint
+            }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.current == index, self.changes[index].change == change else { return }
+                guard let self, self.current == index, self.model?.displayedPDF == shown,
+                      self.changes.indices.contains(index), self.changes[index].change == change else { return }
                 self.model?.pdfSyncTarget = PDFSyncTarget(page: fallback?.page ?? 0, rect: fallback?.rect ?? .zero,
                                                           destination: change.destination)
             }

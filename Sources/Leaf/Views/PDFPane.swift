@@ -56,18 +56,28 @@ enum SyncTeX {
 
     static func lookup(_ click: SourceClick, main: URL, pdf: URL, shown: ProjectModel.DisplayedPDF?,
                        build: Int, running: Bool) -> (hint: (URL, Int)?, reason: String) {
-        switch click.origin {
-        case .live:
+        if case .live = click.origin {
             let hint = sourceHint(click, main: main, pdf: pdf)
             return (hint, hint == nil ? "live-no-glyph" : "glyph")
+        }
+        return checked(origin: click.origin, pdf: pdf, shown: shown, build: build, running: running) {
+            sourceHint(click, main: main, pdf: pdf)
+        }
+    }
+
+    /// Both directions must use the exact PDF and sidecar loaded by this pane.
+    static func checked<T>(origin: PageOrigin, pdf: URL, shown: ProjectModel.DisplayedPDF?,
+                           build: Int, running: Bool, query: () -> T?) -> (hint: T?, reason: String) {
+        switch origin {
+        case .live: return (nil, "live")
         case .built(let generation):
             guard !running else { return (nil, "building") }
             guard generation == build else { return (nil, "stale-build") }
         case .comparison: break
         }
-        guard let shown, shown.origin == click.origin, shown.url == pdf else { return (nil, "different-page") }
+        guard let shown, shown.origin == origin, shown.url == pdf else { return (nil, "different-page") }
         guard let map = shown.map, Map(pdf: pdf) == map else { return (nil, "missing-or-changed-map") }
-        let hint = sourceHint(click, main: main, pdf: pdf)
+        let hint = query()
         guard Map(pdf: pdf) == map else { return (nil, "map-replaced") }
         return (hint, hint == nil ? "synctex-unresolved" : "synctex")
     }
@@ -138,6 +148,8 @@ struct PDFPane: View {
     @Environment(\.colorScheme) private var colorScheme
     /// Where the PDF selection ends, in the pane's coordinates (top-left origin).
     @State private var selectionRect: CGRect?
+    @State private var comment: PDFTextAnchor?
+    @State private var commentRect: CGRect?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -155,16 +167,20 @@ struct PDFPane: View {
                 let reading = model.pdfReadingMode
                 let document = model.document
                 VellumPane(document: document, shown: shown, livePage: model.live.pageUpdate,
-                           comparison: model.comparison, dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
+                           comparison: model.comparison, tab: model.selectedFile, comparing: model.comparison.enabled,
+                           dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
+                           forwardRequest: document.forwardRequest, onForward: { request, view in
+                    model.resolveForward(request, in: view, shown: shown)
+                },
                            fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { model.syncFromPDF($0) },
                            onSelect: { anchor in
                     if model.document === document, model.pdfSelection != anchor { model.pdfSelection = anchor }
                 }, onSelectionRect: { rect in
-                    if selectionRect != rect { selectionRect = rect }
+                    if model.document === document, selectionRect != rect { selectionRect = rect }
                 }, onVisiblePages: { range in
                     document.live.setVisible(range.map { Array($0) })
                 }, findQuery: model.pdfFindShown ? model.pdfFindQuery : nil, findStep: model.pdfFindStep,
-                   pdfOnly: model.layout == .pdf, onFindStatus: { current, total in
+                   layout: model.layout, onFindStatus: { current, total in
                     model.pdfFindStatus = (current, total)
                 }, onFindRequest: { action in
                     switch action {
@@ -206,17 +222,41 @@ struct PDFPane: View {
                 }
                 .overlay(alignment: .topLeading) {
                     // Next to the end of the selection, so commenting is one click away.
-                    if let rect = selectionRect, model.pdfSelection != nil {
+                    // Opening the popover can take key focus from the PDF.
+                    // Keep the draft and its presentation anchor independent of the selection.
+                    if let rect = comment == nil ? selectionRect : commentRect,
+                       let selection = comment ?? model.pdfSelection {
                         GeometryReader { geo in
-                            CommentButton(model: model)
+                            Button {
+                                commentRect = rect
+                                comment = selection
+                            } label: {
+                                Image(systemName: "text.bubble")
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(.circle)
+                            }
+                                .buttonStyle(.plain)
+                                .help("Comment on the selection (added to the source as % COMMENT)")
+                                .accessibilityLabel("Add comment")
                                 .glassEffect(.regular.interactive(), in: .circle)
+                                .opacity(comment == nil ? 1 : 0)
+                                .allowsHitTesting(comment == nil)
+                                .popover(item: $comment, arrowEdge: .top) { anchor in
+                                    CommentForm(model: model, anchor: anchor)
+                                }
                                 .position(x: min(max(rect.maxX + 22, 22), geo.size.width - 22),
                                           y: min(max(rect.minY - 20, 20), geo.size.height - 20))
                         }
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
                     }
                 }
-                .animation(.smooth(duration: 0.2), value: model.pdfSelection != nil)
+                .onChange(of: model.selectedFile) { comment = nil }
+                .onChange(of: ObjectIdentifier(document)) { comment = nil }
+                .onChange(of: model.layout) { comment = nil }
+                .onDisappear {
+                    comment = nil
+                    selectionRect = nil
+                    if model.document === document { model.pdfSelection = nil }
+                }
             } else {
                 ContentUnavailableView {
                     Label(model.compiler.state == .running ? "Compiling…" : "No PDF Yet",
@@ -237,9 +277,13 @@ private struct VellumPane: NSViewRepresentable {
     let shown: ProjectModel.DisplayedPDF
     var livePage: Sprig.PageUpdate?
     let comparison: PDFComparison
+    let tab: URL?
+    let comparing: Bool
     let dark: Bool
     let reading: Bool
     let syncTarget: PDFSyncTarget?
+    let forwardRequest: RevealRequest?
+    let onForward: (RevealRequest, VellumView) -> Void
     var fitRequest = 0
     var zoomRequest = (id: 0, step: 0)
     /// Double-click (or ⌘-click) in the PDF: page (0-based), point in PDF coordinates from the top,
@@ -253,7 +297,7 @@ private struct VellumPane: NSViewRepresentable {
     var findQuery: String? = nil
     var findStep = (id: 0, backwards: false)
     /// The PDF is the only pane: it takes the keyboard focus.
-    var pdfOnly = false
+    var layout: EditorLayout = .split
     var onFindStatus: (Int?, Int) -> Void = { _, _ in }
     var onFindRequest: (NSTextFinder.Action) -> Void = { _ in }
 
@@ -272,19 +316,29 @@ private struct VellumPane: NSViewRepresentable {
         view.onSourceClick = onCommandClick
         view.setRemovals(comparison.removals, label: comparison.label)
         view.onRemovalSelected = comparison.selectedRemoval
+        let c = context.coordinator
+        // Mode changes can invalidate a selection inside updateNSView.
         view.onSelection = { selection in
-            onSelect(selection.map {
+            let anchor = selection.map {
                 PDFTextAnchor(start: $0.start, text: $0.text,
                               source: $0.addition.flatMap(comparison.locations.additionSource))
-            })
+            }
+            DispatchQueue.main.async { if c.attached { onSelect(anchor) } }
         }
-        view.onSelectionRect = onSelectionRect
+        view.onSelectionRect = { rect in
+            DispatchQueue.main.async { if c.attached { onSelectionRect(rect) } }
+        }
+        if c.tab != tab || c.comparing != comparing || c.layout != layout {
+            view.clearSelection()
+            c.tab = tab
+            c.comparing = comparing
+        }
         view.onVisiblePages = onVisiblePages
         view.onFindRequest = onFindRequest
         view.dark = dark
         view.setReadingMode(reading)
-        let c = context.coordinator
         if c.generation != shown.generation || c.url != shown.url {
+            c.forwardID = nil
             c.generation = shown.generation
             c.url = shown.url
             let maps = shown.url == document.live.fullPDF ? document.live.glyphPages : [:]
@@ -332,9 +386,13 @@ private struct VellumPane: NSViewRepresentable {
             let report = onFindStatus, total = c.findQuery == nil ? 0 : view.findCount
             DispatchQueue.main.async { report(current, total) }
         }
-        if c.pdfOnly != pdfOnly {
-            c.pdfOnly = pdfOnly
-            if pdfOnly { DispatchQueue.main.async { view.focus() } }
+        if c.layout != layout {
+            c.layout = layout
+            if layout == .pdf { DispatchQueue.main.async { view.focus() } }
+        }
+        if let forwardRequest, c.forwardID != forwardRequest.id {
+            c.forwardID = forwardRequest.id
+            onForward(forwardRequest, view)
         }
         if let syncTarget, c.syncID != syncTarget.id {
             c.syncID = syncTarget.id
@@ -361,45 +419,27 @@ private struct VellumPane: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: VellumView, coordinator: Coordinator) {
+        coordinator.attached = false
         if let position = view.position { coordinator.document?.position = position }
     }
 
     final class Coordinator {
         weak var document: ProjectDocument?
+        var attached = true
+        var tab: URL?
+        var comparing = false
         var position: VellumView.Position?
         var generation = -1
         var url: URL?
         var syncID: UUID?
+        var forwardID: UUID?
         var fitRequest = 0
         var zoomRequest = 0
         var liveSerial = -1
         var findQuery: String?
         var findStep = 0
         var findWasOpen = false
-        var pdfOnly = false
-    }
-}
-
-/// Comment on the text selected in the PDF: the note goes into the source as `% COMMENT: …`.
-private struct CommentButton: View {
-    @Bindable var model: ProjectModel
-    @State private var anchor: PDFTextAnchor?
-
-    var body: some View {
-        Button {
-            anchor = model.pdfSelection
-        } label: {
-            Image(systemName: "text.bubble")
-                .frame(width: 30, height: 30)
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)   // the glass circle is the only background
-        .help(model.pdfSelection == nil ? "Select text in the PDF to comment on it"
-                                        : "Comment on the selection (added to the source as % COMMENT)")
-        .accessibilityLabel("Add comment")
-        .popover(item: $anchor, arrowEdge: .top) { anchor in
-            CommentForm(model: model, anchor: anchor)
-        }
+        var layout: EditorLayout?
     }
 }
 

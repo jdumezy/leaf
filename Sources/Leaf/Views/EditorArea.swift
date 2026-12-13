@@ -77,7 +77,7 @@ private struct StatusBar: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .help(model.syncTitle + " (⇧⌘J)")
-            .disabled(!model.isMarkdown && model.compiler.pdfURL == nil)
+            .disabled(!model.isMarkdown && model.displayedPDF == nil)
             Text("Ln \(model.caretLine + 1), Col \(model.caretColumn + 1)")
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)

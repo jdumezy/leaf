@@ -119,7 +119,11 @@ final class SyncSweepTests: XCTestCase {
                 print("\(job.main) \(mode) literal word at both targets \(hits)/\(count)")
                 XCTAssertGreaterThan(count, 0)
             }
-            try report.write(toFile: job.report, atomically: true, encoding: .utf8)
+            var output = URL(fileURLWithPath: job.report)
+            if let directory = ProcessInfo.processInfo.environment["LEAF_SYNC_REPORT"] {
+                output = URL(fileURLWithPath: directory).appendingPathComponent(output.lastPathComponent)
+            }
+            try report.write(to: output, atomically: true, encoding: .utf8)
         }
     }
 }

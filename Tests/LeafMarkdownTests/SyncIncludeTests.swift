@@ -54,6 +54,27 @@ final class SyncIncludeTests: XCTestCase {
         XCTAssertEqual(lookup(), "different-page")
     }
 
+    func testForwardFreshnessAndComparisonSidecarReplacement() throws {
+        try Data([1]).write(to: pdf)
+        let sidecar = pdf.deletingPathExtension().appendingPathExtension("synctex.gz")
+        try Data([2]).write(to: sidecar)
+        let shown = ProjectModel.DisplayedPDF(url: pdf, generation: 7, origin: .comparison(7),
+                                              map: try XCTUnwrap(SyncTeX.Map(pdf: pdf)))
+        for origin in [PageOrigin.live(7), .built(6), .comparison(3)] {
+            let lookup = SyncTeX.checked(origin: origin, pdf: pdf, shown: shown, build: 7, running: false) {
+                XCTFail("Unrelated map was queried")
+                return 1
+            }
+            XCTAssertNil(lookup.hint)
+        }
+        let replaced = SyncTeX.checked(origin: shown.origin, pdf: pdf, shown: shown, build: 0, running: true) {
+            try? Data([3, 4]).write(to: sidecar)
+            return 7
+        }
+        XCTAssertEqual(replaced.reason, "map-replaced")
+        XCTAssertNil(replaced.hint)
+    }
+
     func testMissingAndRejectedHintsUseNeighboringProse() {
         let chapter = root.appendingPathComponent("chapter.tex")
         let map = resolver("\\input{chapter}\nWe discuss one normalization.\n$3 \\approx 2^{192}$", extra: [
