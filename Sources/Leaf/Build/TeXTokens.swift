@@ -3,7 +3,7 @@ import Foundation
 /// Byte offsets are into the original UTF-8. Trivia stays in the source, so reflowing
 /// a paragraph doesn't turn every space into an edit.
 struct TeXTokens {
-    enum Kind { case word, format, math, display, alignment, reference, structural, opaque, boundary }
+    enum Kind { case word, format, math, display, alignment, reference, structural, opaque, boundary, spacing }
     struct Token {
         let bytes: ArraySlice<UInt8>
         let line: Int
@@ -11,6 +11,27 @@ struct TeXTokens {
         var start: Int { bytes.startIndex }
         var end: Int { bytes.endIndex }
         var text: String { String(decoding: bytes, as: UTF8.self) }
+
+        var isHeading: Bool {
+            kind == .structural && text.contains(/^\\(?:part|chapter|(?:sub){0,2}section|(?:sub)?paragraph)\b/)
+        }
+
+        // Treat spacing and empty wrappers as trivia on both sides of the diff.
+        // Leave the original bytes in place, including every source newline.
+        var isBlank: Bool {
+            switch kind {
+            case .word: return bytes.first.map { $0 >= 128 } == true && text.allSatisfy(\.isWhitespace)
+            case .spacing: return true
+            case .format, .reference:
+                return text.contains(/^\\[a-zA-Z@]+\*?\s*\{[\s~{}]*\}$/)
+            case .structural:
+                // A zero-argument macro followed by {} can still print text.
+                return isHeading && text.contains(/\{[\s~{}]*\}$/)
+            case .math, .display:
+                return text.contains(/^(?:\$\$?|\\[\[(])[\s~{}]*(?:\$\$?|\\[\])])$/)
+            default: return false
+            }
+        }
 
         // A comment inserted inside a multiline command or equation is
         // inside a single token. Compare without it, keeping real byte offsets.
@@ -58,7 +79,10 @@ struct TeXTokens {
                 if i == bytes.count { end = start; return }
                 continue
             }
-            if hasBody { tokens.append(Token(bytes: bytes[start..<i], line: first, kind: kind)) }
+            if hasBody {
+                let token = Token(bytes: bytes[start..<i], line: first, kind: kind)
+                if !token.isBlank { tokens.append(token) }
+            }
         }
         end = i
     }
@@ -173,6 +197,11 @@ struct TeXTokens {
         if name == "(" { return through(#"\)"#) ? .math : .opaque }
         if name == "[" { return through(#"\]"#) ? .display : .opaque }
         if byte == 42 { i += 1 }
+        if ["par", "newline", "linebreak", "noindent", "indent", "quad", "qquad",
+            "smallskip", "medskip", "bigskip", " ", ",", ":", ";", "!"].contains(name) {
+            if name == "linebreak" && byte == 91 { _ = group() }
+            return .spacing
+        }
         if name == "verb" || name == "lstinline" || name == "mintinline" {
             if byte == 91 { _ = group() }
             if name == "mintinline", byte == 123 { _ = group() }
@@ -224,6 +253,7 @@ struct TeXTokens {
         if name == "\\" || name == "begin" || name == "end" || name == "hline" || name == "cline" {
             return .opaque
         }
+        if mandatory && ["vspace", "hspace"].contains(name) { return .spacing }
         if mandatory && Self.formatted.contains(name) { return .format }
         if mandatory && (name.lowercased().contains("cite") || name.lowercased().hasSuffix("ref")) {
             return .reference

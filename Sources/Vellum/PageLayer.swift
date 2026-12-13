@@ -14,6 +14,8 @@ final class StillShapeLayer: CAShapeLayer {
 /// it for huge pages, and an overlay for the selection and the SyncTeX highlight.
 final class PageLayer: StillLayer {
     private(set) var shown: RenderKey?
+    // Keep the page behind the pixels until an asynchronous render actually swaps them.
+    var shownPage: DisplayPage?
     private var tiles: [RenderKey: CALayer] = [:]
     private let overlay = StillLayer()
     private let selection = StillShapeLayer()
@@ -60,6 +62,7 @@ final class PageLayer: StillLayer {
     func reset() {
         contents = nil
         shown = nil
+        shownPage = nil
         tiles.values.forEach { $0.removeFromSuperlayer() }
         tiles.removeAll()
     }

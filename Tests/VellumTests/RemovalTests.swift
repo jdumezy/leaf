@@ -19,6 +19,9 @@ final class RemovalTests: XCTestCase {
         XCTAssertEqual(page.addition(at: CGPoint(x: 110, y: 683)), anchorID + ".0")
         XCTAssertNil(page.addition(at: CGPoint(x: 110, y: 665)))
         XCTAssertNil(page.addition(at: CGPoint(x: 144, y: 683)))
+        let empty = DisplayList(size: size, lines: [], ops: [], fonts: .empty,
+                                anchors: [anchorID + ".0.s": point, anchorID + ".0.e": point])
+        XCTAssertNil(SourcePage(list: empty, number: 1).addition(at: point))
         XCTAssertThrowsError(try DisplayList(data: marked.encoded().dropLast(), fonts: .empty))
     }
 

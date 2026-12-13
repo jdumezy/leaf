@@ -34,7 +34,11 @@ struct SourceDiff {
     static let preamble = [
         #"\AddToHook{begindocument/before}{\RequirePackage{xcolor}}"#,
         #"\protected\long\def\LeafAdd#1{{\color[RGB]{20,98,214}#1}}"#,
-        #"\protected\def\LeafMark{\ifvmode\nointerlineskip\vbox to0pt{\hbox{\llap{\LeafAdd{\vrule width1.5pt height7pt}\kern3pt}}\vss}\else\LeafAdd{\vrule width1.5pt height7pt}\fi}"#,
+        #"\protected\def\LeafBar{\llap{\LeafAdd{\vrule width1.5pt height7pt}\kern3pt}}"#,
+        // A vertical zero-height box belongs to the preceding paragraph. Attach
+        // the bar and its destination to the first actual line, even across a break.
+        #"\protected\def\LeafMark#1{\ifvmode\AddToHookNext{para/begin}{\LeafAt{#1}\LeafBar}"#,
+        #"\else\LeafAt{#1}\ifhmode\ifinner\else\vadjust{\vbox to0pt{\vss\hbox{\LeafBar}}}\fi\fi\fi}"#,
         #"\protected\def\LeafAt#1{\ifdefined\pdfextension\pdfextension dest name{#1} xyz\relax\else\ifdefined\pdfdest\pdfdest name{#1} xyz\relax\fi\fi}"#,
         #"\newcount\LeafCount\newcount\LeafIndex\newcount\LeafPart\newbox\LeafSlice"#,
         #"\def\LeafBox#1{\csname LeafSaved#1\endcsname}"#,
@@ -80,9 +84,10 @@ struct SourceDiff {
             let destination = "leaf.\(id).\(removed.lowerBound)"
             var change = Change(line: line, column: column, destination: destination)
             let marker = "\\LeafAt{\(destination)}"
+            let paragraph = current.first?.isHeading == true ? "\\par" : ""
+            let bar = "\(paragraph)\\LeafMark{\(destination)}"
             if coarse.contains(line) {
-                result += marker.utf8
-                result += #"\LeafMark{}"#.utf8
+                result += bar.utf8
                 changes.append(change)
                 continue
             }
@@ -99,6 +104,11 @@ struct SourceDiff {
                 quote += token.comparisonText
             }
             let nextKind = new.indices.contains(added.lowerBound) ? new[added.lowerBound].kind : nil
+            if body.isEmpty && current.allSatisfy({ $0.kind == .opaque || $0.kind == .structural }) {
+                result += bar.utf8
+                changes.append(change)
+                continue
+            }
             let display = current.first.flatMap(Self.displayDelimiters)
             if nextKind == .word || nextKind == .format || nextKind == .math {
                 result += #"\leavevmode"#.utf8
@@ -132,7 +142,6 @@ struct SourceDiff {
                 cursor = token.end
             }
             changes.append(change)
-            if change.removed == nil && change.additionLines.isEmpty { result += #"\LeafMark{}"#.utf8 }
         }
         result += now.bytes[cursor...]
         return Marked(text: String(decoding: result, as: UTF8.self), changes: changes, inputs: now.inputs)
@@ -212,9 +221,9 @@ struct SourceDiff {
         func equal(_ x: Int, _ y: Int) -> Bool {
             let lhs = a[x], rhs = b[y]
             if lhs.bytes.elementsEqual(rhs.bytes) { return true }
-            guard lhs.kind == rhs.kind, lhs.kind != .word,
-                  lhs.bytes.contains(37) || rhs.bytes.contains(37) else { return false }
-            return lhs.comparisonText == rhs.comparisonText
+            guard lhs.kind == rhs.kind, lhs.kind != .word else { return false }
+            // Arguments and equations are single tokens, including their trivia.
+            return lhs.comparisonText.filter { !$0.isWhitespace } == rhs.comparisonText.filter { !$0.isWhitespace }
         }
         var start = 0, m = a.count, n = b.count
         while start < min(m, n) && equal(start, start) { start += 1 }

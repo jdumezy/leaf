@@ -36,6 +36,8 @@ final class SyncSweepTests: XCTestCase {
         for job in try JSONDecoder().decode([Job].self, from: data) {
             let pdf = URL(fileURLWithPath: job.pdf)
             let main = URL(fileURLWithPath: job.main)
+            let shown = ProjectModel.DisplayedPDF(url: pdf, generation: 1, origin: .built(0),
+                                                  map: try XCTUnwrap(SyncTeX.Map(pdf: pdf)))
             let bib = BibIndex()
             for file in job.bibs { bib.loadFile(URL(fileURLWithPath: file)) }
             let resolver = SourceResolver(root: URL(fileURLWithPath: job.root), main: main, pdf: pdf, buffers: [:], bib: bib)
@@ -72,10 +74,10 @@ final class SyncSweepTests: XCTestCase {
                     DispatchQueue.concurrentPerform(iterations: 4) { worker in
                         for j in stride(from: worker, to: requests.count, by: 4) {
                             let (click, start) = requests[j]
-                            let hint = SyncTeX.sourceHint(click, main: main, pdf: pdf)
+                            let hint = SyncTeX.lookup(click, main: main, pdf: pdf, shown: shown, build: 0, running: false).hint
                             let same = click.wordPoint != nil && click.wordPoint == start.wordPoint &&
                                 click.sourceFile == start.sourceFile && click.sourceLine == start.sourceLine
-                            let comment = same ? hint : SyncTeX.sourceHint(start, main: main, pdf: pdf)
+                            let comment = same ? hint : SyncTeX.lookup(start, main: main, pdf: pdf, shown: shown, build: 0, running: false).hint
                             hints.withLock { $0[j] = (hint, comment) }
                         }
                     }

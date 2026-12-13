@@ -1,9 +1,10 @@
 import Foundation
 import QuartzCore
+import Vellum
 
 /// Client of the `sprig` helper (docs/sprig.md): a LuaLaTeX kept running with a snapshot
 /// per page, so an edit re-typesets only from its page. Leaf runs at most one at a time, for the
-/// project in front; latexmk still makes the final PDF, SyncTeX and fresh references.
+/// last edited project; latexmk still makes the final PDF, SyncTeX and fresh references.
 @Observable
 final class Sprig {
     enum State: Equatable {
@@ -15,14 +16,14 @@ final class Sprig {
     }
 
     /// A page re-typeset after an edit, replacing page `page` (1-based).
-    struct PageUpdate: Equatable {
-        enum Content: Equatable {
+    struct PageUpdate {
+        enum Content {
             /// Page `pdfPage` of the PDF `data` (usually a one-page PDF, `pdfPage` 1).
             case pdf(Data, pdfPage: Int)
-            /// A display list (docs/sprig.md), drawn with the font table at `fonts`.
-            case displayList(Data, fonts: URL?)
+            case displayList(SourcePage)
         }
         let serial: Int
+        let generation: Int
         let page: Int
         let content: Content
     }
@@ -36,7 +37,13 @@ final class Sprig {
     private(set) var pageUpdate: PageUpdate?
     /// The newest complete live PDF (a private copy: the engine deletes its own files).
     private(set) var fullPDF: URL?
-    private(set) var fullPDFSerial = 0
+    private(set) var fullGeneration = 0
+    // Snapshot on "done", including lists SwiftUI coalesced before updating the view.
+    // These pages own their fonts and files, independent of the helper's lifetime.
+    private(set) var glyphPages: [Int: SourcePage] = [:]
+    private var pendingPages: [Int: SourcePage] = [:]
+
+    func clearPageUpdate() { pageUpdate = nil }
     /// When the last edit was sent: a latexmk PDF from before that is older than what's on screen.
     private(set) var lastEditAt: Date?
 
@@ -60,7 +67,7 @@ final class Sprig {
     // Keep partial lines, font tables and queued UI events scoped to one launch.
     private final class Session: @unchecked Sendable {
         var lineBuffer = Data()
-        var fontTable: URL?
+        var fontTable: FontTable?
     }
     private var session: Session?
 
@@ -193,6 +200,7 @@ final class Sprig {
         stopping = false
         lastEditAt = nil
         newestGeneration = -1
+        pendingPages.removeAll()
         reloadSent = false
         state = .starting
 
@@ -223,6 +231,7 @@ final class Sprig {
     func stop() {
         startTimeout?.cancel()
         session = nil
+        pendingPages.removeAll()
         pageUpdate = nil
         guard let p = process else { return }
         Self.retiring = p
@@ -314,6 +323,7 @@ final class Sprig {
         guard state == .live else { return false }
         if generation < newestGeneration, reloadSent {
             reloadSent = false
+            pendingPages.removeAll()
             newestGeneration = -1
         }
         guard generation >= newestGeneration else { return false }
@@ -333,8 +343,6 @@ final class Sprig {
         }
     }
 
-    /// Keeps a private copy of a new font table (the engine's directory is emptied when it
-    /// restarts), and the one before it a moment, for pages still being drawn with it.
     /// Deletes a superseded private copy later, off the main thread (a delete on the main
     /// thread showed up in freezes); slow deletes are logged with their path.
     private static func removeLater(_ url: URL, after seconds: Double) {
@@ -344,15 +352,6 @@ final class Sprig {
             let ms = (CACurrentMediaTime() - start) * 1000
             if ms > 50 { LeafLog.event(String(format: "slow cleanup: removing %@ took %.0f ms", url.path, ms)) }
         }
-    }
-
-    private func keepFontTable(_ path: String, session: Session) {
-        let copy = copies.appendingPathComponent("fonts-\(UUID().uuidString.prefix(6)).ldf")
-        guard (try? FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: copy)) != nil else { return }
-        if let previous = session.fontTable {
-            Self.removeLater(previous, after: 30)
-        }
-        session.fontTable = copy
     }
 
     private func handle(_ event: [String: Any], session: Session) {
@@ -366,14 +365,20 @@ final class Sprig {
             }
         } else if let page = event["page"] as? Int, let path = event["dl"] as? String {
             let generation = event["gen"] as? Int ?? 0
-            if let fonts = event["fonts"] as? String { keepFontTable(fonts, session: session) }
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
-            let fonts = session.fontTable
+            if let path = event["fonts"] as? String {
+                session.fontTable = try? FontTable(data: Data(contentsOf: URL(fileURLWithPath: path)))
+            }
+            guard let fonts = session.fontTable,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  let list = try? DisplayList(data: data, fonts: fonts) else { return }
+            let source = SourcePage(list: list, number: page, generation: generation)
             DispatchQueue.main.async {
                 guard self.session === session, self.accepts(generation) else { return }
+                self.pendingPages[page] = source
+                guard !list.fallback else { return }
                 LeafLog.note("live page \(page) updated")
                 self.serial += 1
-                self.pageUpdate = PageUpdate(serial: self.serial, page: page, content: .displayList(data, fonts: fonts))
+                self.pageUpdate = PageUpdate(serial: self.serial, generation: generation, page: page, content: .displayList(source))
             }
         } else if let page = event["page"] as? Int, let path = event["pdf"] as? String {
             let generation = event["gen"] as? Int ?? 0
@@ -383,7 +388,7 @@ final class Sprig {
             DispatchQueue.main.async {
                 guard self.session === session, self.accepts(generation) else { return }
                 self.serial += 1
-                self.pageUpdate = PageUpdate(serial: self.serial, page: page, content: .pdf(data, pdfPage: pdfPage))
+                self.pageUpdate = PageUpdate(serial: self.serial, generation: generation, page: page, content: .pdf(data, pdfPage: pdfPage))
             }
         } else if let generation = event["done"] as? Int, let path = event["pdf"] as? String {
             // A private copy, so the file stays while it is on screen.
@@ -396,7 +401,11 @@ final class Sprig {
                 }
                 let previous = self.fullPDF
                 self.fullPDF = copy
-                self.fullPDFSerial += 1
+                self.fullGeneration = generation
+                if let count = event["pages"] as? Int {
+                    self.pendingPages = self.pendingPages.filter { $0.key <= count }
+                }
+                self.glyphPages = self.pendingPages
                 self.onFullPDF?()
                 // Keep the previous copy a moment: the view may still be reading it.
                 if let previous {

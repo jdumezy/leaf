@@ -177,9 +177,14 @@ extension VellumView {
     // MARK: Clicks
 
     func sourceClick(at p: CGPoint) {
-        guard let (i, point) = pagePoint(p) else { return }
-        let page = pages[i]
-        let click = page.source.sourceClick(page: page.sourceIndex, at: point, within: crop(i))
+        guard let i = columns.page(at: p, nearest: true) else { return }
+        let page = pageLayers[i].shownPage ?? pages[i]
+        let frame = columns.frames[i]
+        let size = page.geometry.size
+        let display = CGPoint(x: (p.x - frame.minX) * size.width / frame.width,
+                              y: size.height - (p.y - frame.minY) * size.height / frame.height)
+        let point = display.applying(page.geometry.displayToPage)
+        let click = page.source.sourceClick(page: page.sourceIndex, at: point, within: page.geometry.crop)
         clearSelection(notify: true)
         onSourceClick?(click)
     }
@@ -247,26 +252,72 @@ extension SourcePage {
                 }
             }
         }
+        // Interword glue has no glyph. Keep a click in a narrow gap on its own
+        // line and column, without snapping distant clicks in the margins.
+        if best == nil, let caret = text.caret(at: point, within: crop) {
+            for i in [caret - 1, caret] where text.glyphs.indices.contains(i) {
+                let r = text.glyphs[i].rect
+                if let crop, !crop.contains(CGPoint(x: r.midX, y: r.midY)) { continue }
+                guard r.insetBy(dx: -5, dy: -2).contains(point) else { continue }
+                let d = hypot(max(0, abs(r.midX - point.x) - r.width / 2), r.midY - point.y)
+                if d < distance { best = i; distance = d }
+            }
+        }
         return best
     }
 
     private func sourceClick(page: Int, at point: CGPoint, within crop: CGRect?, selected: Int?) -> SourceClick {
         let text = self.text
-        var click = SourceClick(page: page, x: point.x - mediaBox.minX, y: mediaBox.maxY - point.y, word: nil)
+        var click = SourceClick(page: page, origin: origin, x: point.x - mediaBox.minX, y: mediaBox.maxY - point.y, word: nil)
         if let index = selected {
             let range = text.wordRange(around: index)
             click.word = text.string(range)
             let middle = text.glyphs[range.lowerBound + range.count / 2].rect
             click.wordPoint = CGPoint(x: middle.midX - mediaBox.minX, y: mediaBox.maxY - middle.midY)
             let lo = range.lowerBound, hi = range.upperBound
-            click.before = text.string(max(0, lo - 64)..<lo, within: crop)
+            // Keep the preceding line's header even at the far end of a long line.
+            click.before = text.string(max(0, lo - 128)..<lo, within: crop)
             click.after = text.string(hi..<min(hi + 64, text.glyphs.count), within: crop)
+            // string(_:) only includes separators between glyphs inside its range.
+            if lo > 0, text.glyphs[lo - 1].lineEnd, !click.before.hasSuffix("-") { click.before += "\n" }
+            if text.glyphs[hi - 1].lineEnd { click.after = "\n" + click.after }
         }
         if let files = list?.fonts.files, !text.glyphs.isEmpty,
-           let i = selected ?? text.caret(at: point, within: crop),
-           let (file, line) = text.glyphs[min(i, text.glyphs.count - 1)].source, files.indices.contains(file) {
-            click.sourceFile = files[file]
-            click.sourceLine = line
+           let i = selected ?? text.caret(at: point, within: crop) {
+            let index = min(i, text.glyphs.count - 1)
+            func location(_ n: Int) -> (Int, Int)? {
+                guard let (file, line) = text.glyphs[n].source, files.indices.contains(file), line > 0 else { return nil }
+                return (file, line)
+            }
+            // A superscript or a delimiter can be an untagged run. Prefer
+            // nearby ink on its baseline over a different typesetting's map.
+            var source = location(index)
+            if source == nil {
+                let box = text.glyphs[index].rect
+                var distance = CGFloat.infinity
+                for j in max(0, index - 32)..<min(index + 33, text.glyphs.count) {
+                    let r = text.glyphs[j].rect
+                    guard let tag = location(j), r.intersects(box.insetBy(dx: -12, dy: -2)) else { continue }
+                    let d = hypot(r.midX - box.midX, 2 * (r.midY - box.midY))
+                    if d < distance { source = tag; distance = d }
+                }
+            }
+            if let (file, line) = source {
+                click.sourceFile = files[file]
+                click.sourceLine = line
+            }
+        }
+        if case .live = origin, let glyphPage, glyphPage.list != nil {
+            // A resumed run can reuse earlier pages. For a list from a previous
+            // run require matching text at the same position before using it.
+            let mapped = glyphPage.sourceClick(page: page, at: point, within: crop)
+            if mapped.sourceLine != nil, glyphPage.origin == origin ||
+                (click.word != nil && click.word == mapped.word &&
+                 click.before.suffix(16) == mapped.before.suffix(16) &&
+                 click.after.prefix(16) == mapped.after.prefix(16)) {
+                click.sourceFile = mapped.sourceFile
+                click.sourceLine = mapped.sourceLine
+            }
         }
         return click
     }

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Vellum
 
 extension ProjectModel {
     func scheduleIdleCompile() {
@@ -37,13 +38,21 @@ extension ProjectModel {
     func liveProducedPDF() {
         if let url = live.fullPDF {
             if comparison.active { comparison.liveReady() }
-            show(url)
+            show(url, origin: .live(live.fullGeneration))
         }
     }
 
-    func show(_ url: URL) {
+    func show(_ url: URL, origin: PageOrigin? = nil) {
         displayCounter += 1
-        displayedPDF = DisplayedPDF(url: url, generation: displayCounter)
+        live.clearPageUpdate()
+        let origin = origin ?? .built(compiler.pdfGeneration)
+        let map: SyncTeX.Map?
+        switch origin {
+        case .live: map = nil
+        case .comparison: map = SyncTeX.Map(pdf: url)
+        case .built: map = compiler.syncMap
+        }
+        displayedPDF = DisplayedPDF(url: url, generation: displayCounter, origin: origin, map: map)
     }
 
     var dirtyTexts: [URL: String] {

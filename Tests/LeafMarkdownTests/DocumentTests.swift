@@ -181,6 +181,32 @@ final class DocumentTests: XCTestCase {
         XCTAssertFalse(model.live.isRunning)
     }
 
+    @MainActor func testFocusCannotTakePreviewButTypingCan() throws {
+        let registry = ProjectRegistry()
+        let projects = try ["paper", "slides"].map { name in
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let model = registry.model(for: folder)
+            let file = try write(name + "/main.tex", body)
+            model.tree = .scan(folder)
+            model.updateDocuments(MainFile(tree: model.tree))
+            model.select(file)
+            return model
+        }
+        defer { projects.forEach { $0.closeProject() } }
+        registry.bringForward(projects[0])
+        registry.bringForward(projects[1])
+        XCTAssertEqual(projects.map(\.previewAllowed), [true, false])
+        let buffer = try XCTUnwrap(projects[1].currentBuffer)
+        buffer.storage.append(NSAttributedString(string: "First edit"))
+        buffer.noteEdit()
+        registry.bringForward(projects[0])
+        XCTAssertEqual(projects.map(\.previewAllowed), [false, true])
+        XCTAssertTrue(projects[1].dirtyTexts[buffer.url]?.hasSuffix("First edit") == true)
+        projects[0].currentBuffer?.noteEdit()
+        XCTAssertEqual(projects.map(\.previewAllowed), [true, false])
+    }
+
     @MainActor func testSwitchDebouncesAndCancels() {
         let gate = DocumentSwitch()
         var starts: [Int] = []

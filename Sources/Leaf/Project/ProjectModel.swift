@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Vellum
 
 enum SidebarMode: String, CaseIterable, Identifiable {
     case files, structure, tags, search
@@ -114,6 +115,7 @@ final class ProjectModel {
     @ObservationIgnored var recentDocuments: [URL] = []
     @ObservationIgnored var restoringTabs = true
     @ObservationIgnored var previewAllowed = true
+    @ObservationIgnored var onSourceEdit: (() -> Void)?
     let documentSwitch = DocumentSwitch()
     var pinned = false
     var comparison: PDFComparison { document.comparison }
@@ -150,6 +152,8 @@ final class ProjectModel {
     struct DisplayedPDF: Equatable {
         var url: URL
         var generation: Int
+        let origin: PageOrigin
+        let map: SyncTeX.Map?
     }
     var displayedPDF: DisplayedPDF? {
         get { document.displayedPDF }
@@ -314,6 +318,9 @@ final class ProjectModel {
             buffer.scheduleMarkdownSave()
             return
         }
+        // The text storage (including Compare's marked copy) already contains the
+        // edit. A new helper opens that snapshot without replaying the delta.
+        onSourceEdit?()
         noteTyping(buffer)
         saveWork?.cancel()
         saveRevision += 1

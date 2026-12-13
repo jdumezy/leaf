@@ -29,6 +29,67 @@ final class SyncIncludeTests: XCTestCase {
         return click
     }
 
+    func testOnlyMatchingBuiltPagesCanQuerySyncTeX() throws {
+        let sidecar = pdf.deletingPathExtension().appendingPathExtension("synctex.gz")
+        try Data([1]).write(to: pdf)
+        try Data([2]).write(to: sidecar)
+        let map = try XCTUnwrap(SyncTeX.Map(pdf: pdf))
+        let shown = ProjectModel.DisplayedPDF(url: pdf, generation: 7, origin: .built(3), map: map)
+        var request = click("word")
+        func lookup(_ build: Int = 3, running: Bool = false) -> String {
+            SyncTeX.lookup(request, main: main, pdf: pdf, shown: shown, build: build, running: running).reason
+        }
+        XCTAssertEqual(lookup(), "live-no-glyph")
+        request.sourceFile = "main.tex"
+        request.sourceLine = 62
+        XCTAssertEqual(lookup(), "glyph")
+        XCTAssertEqual(SyncTeX.sourceHint(request, main: main, pdf: pdf)?.1, 61)
+        request = click("word")
+        request.origin = .built(3)
+        XCTAssertEqual(lookup(4), "stale-build")
+        XCTAssertEqual(lookup(running: true), "building")
+        try Data([3, 4]).write(to: sidecar)
+        XCTAssertEqual(lookup(), "missing-or-changed-map")
+        request.origin = .comparison(7)
+        XCTAssertEqual(lookup(), "different-page")
+    }
+
+    func testMissingAndRejectedHintsUseNeighboringProse() {
+        let chapter = root.appendingPathComponent("chapter.tex")
+        let map = resolver("\\input{chapter}\nWe discuss one normalization.\n$3 \\approx 2^{192}$", extra: [
+            chapter: "\\subsection{One Normalization}\n\\begin{lemma}[Unique execution]\nA well-formed graph has exactly one execution."
+        ])
+        for hint in [nil, (main, 493), (main, 528), (main, 1)] {
+            let number = click("2", before: "3.", after: "One Normalization\nNext page")
+            let heading = map.resolve(number, hint: hint)
+            XCTAssertEqual(heading?.file, chapter)
+            XCTAssertEqual(heading?.line, 0)
+            let punctuation = click(")", before: "Lemma 1 (Unique execution", after: ". A well-formed graph has exactly")
+            let lemma = map.resolve(punctuation, hint: hint)
+            XCTAssertEqual(lemma?.file, chapter)
+            XCTAssertEqual(lemma?.line, 1)
+        }
+        let ambiguous = resolver("other words\nother words")
+        XCTAssertNil(ambiguous.resolve(click("?", before: "other words"), hint: nil))
+    }
+
+    func testGeneratedLinesNeedUniqueSourceEvidence() {
+        let map = resolver("\\part{Overview}\n\\author{Jane Doe\\inst{1} \\and Kim Jones}" +
+                           "\nrender(value),\n)\n\\part{Discussion}\n\\part{Discussion}")
+        let toc = pdf.deletingPathExtension().appendingPathExtension("toc")
+        let bbl = pdf.deletingPathExtension().appendingPathExtension("bbl")
+        let vrb = pdf.deletingPathExtension().appendingPathExtension("vrb")
+        XCTAssertEqual(map.resolve(click("II", after: "Overview 23"), hint: (toc, 1))?.line, 0)
+        XCTAssertNil(map.resolve(click("III", after: "Discussion 41"), hint: (toc, 3)))
+        let header = click("and", before: "6 Jane Doe", after: "Kim Jones\nReferences")
+        XCTAssertEqual(map.resolve(header, hint: (bbl, 0))?.line, 1)
+        XCTAssertEqual(map.resolve(click(")", before: "render(value),\n"), hint: (vrb, 0))?.line, 3)
+        let body = click("generated", before: "12 3 Overview\nA paragraph of text")
+        let chapter = "\\chapter{Overview}\n\n\\sample[1-3]"
+        XCTAssertEqual(resolver(chapter).resolve(body, hint: (bbl, 0))?.line, 2)
+        XCTAssertNil(resolver(chapter + "\n\\more").resolve(body, hint: (bbl, 0)))
+    }
+
     func testTexURLAddsExtension() {
         let base = URL(fileURLWithPath: "/p/manuscript")
         XCTAssertEqual(ProjectModel.texURL("chap/intro", relativeTo: base).path, "/p/manuscript/chap/intro.tex")

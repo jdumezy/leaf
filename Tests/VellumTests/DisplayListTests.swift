@@ -51,6 +51,29 @@ final class DisplayListTests: XCTestCase {
         return (pdfPage, list)
     }
 
+    func testCompleteLivePDFKeepsGlyphMapAfterHandover() throws {
+        let (_, list) = try Self.list(Fixtures.article)
+        let data = try Fixtures.data(Fixtures.article)
+        var maps = [1: SourcePage(list: list, number: 1, generation: 9)]
+        let doc = try XCTUnwrap(VellumDocument(data: data, origin: .live(9), glyphPages: maps))
+        maps.removeAll() // the old client releases its session
+        let page = doc.pages[0]
+        let index = try XCTUnwrap(glyphIndex(of: "Fixture", in: page.text))
+        let rect = page.text.glyphs[index].rect
+        let point = CGPoint(x: rect.midX, y: rect.midY)
+        let click = page.sourceClick(page: 0, at: point)
+        XCTAssertEqual(click.origin, .live(9))
+        XCTAssertEqual(click.sourceFile, "main.tex")
+        XCTAssertEqual(click.sourceLine, 1)
+        XCTAssertEqual(page.selectionStart(page: 0, range: index..<(index + 1))?.sourceLine, 1)
+        let built = try XCTUnwrap(VellumDocument(data: data, origin: .built(8)))
+        XCTAssertNil(built.pages[0].sourceClick(page: 0, at: point).sourceLine)
+        let changed = Fixtures.makePDF(pages: [[("Unrelated", point)]])
+        let old = SourcePage(list: list, number: 1, generation: 9)
+        let next = try XCTUnwrap(VellumDocument(data: changed, origin: .live(10), glyphPages: [1: old]))
+        XCTAssertNil(next.pages[0].sourceClick(page: 0, at: point).sourceLine)
+    }
+
     func testEncodingRoundTrip() throws {
         let fonts = FontTable(fonts: [
             FontTable.Font(id: 3, format: .openType, faceIndex: 1, size: 9.96, path: "/x/lmroman10-regular.otf"),

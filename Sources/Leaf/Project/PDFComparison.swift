@@ -349,7 +349,7 @@ final class PDFComparison {
                 case .success(let pdf):
                     self.status = ""
                     self.displayedBuild = job
-                    model.show(pdf)
+                    model.show(pdf, origin: .comparison(model.displayCounter + 1))
                 case .failure(let error):
                     if let diagnostic = error as? ComparisonBuild.TeXError,
                        self.typesetError(file: diagnostic.file, line: diagnostic.line) { return }

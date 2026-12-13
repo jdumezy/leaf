@@ -5,13 +5,14 @@ import QuartzCore
 /// on it in PDF points from its top-left (as SyncTeX wants), and the word under the pointer.
 public struct SourceClick: Equatable, Sendable {
     public var page: Int
+    public var origin: PageOrigin = .built(0)
     public var x: Double
     public var y: Double
     public var word: String?
     /// A stable SyncTeX query point for clicks and selection starts in the same word.
     public var wordPoint: CGPoint?
     /// The source file and 1-based line of the glyph clicked, when the page knows them (live
-    /// pages from display lists); otherwise SyncTeX has to be asked.
+    /// pages from display lists or a corresponding complete live PDF).
     public var sourceFile: String?
     public var sourceLine: Int?
     /// Nearby text for distinguishing repeated words. Never included in the event log.
@@ -165,10 +166,12 @@ public final class VellumView: NSView {
 
     /// Shows the PDF at `url`. Pages whose content didn't change keep their images untouched.
     /// `keepPosition` false scrolls to the top and fits the width again.
-    public func load(url: URL, keepPosition: Bool = true, completion: (() -> Void)? = nil) {
+    public func load(url: URL, keepPosition: Bool = true, origin: PageOrigin = .built(0),
+                     glyphPages: [Int: SourcePage] = [:], completion: (() -> Void)? = nil) {
         modelQueue.async { [weak self] in
-            guard let data = try? Data(contentsOf: url) else { return }
-            self?.modelLoad(data, keepPosition: keepPosition, completion: completion)
+            guard let data = try? Data(contentsOf: url),
+                  let doc = VellumDocument(data: data, origin: origin, glyphPages: glyphPages) else { return }
+            self?.modelLoad(doc, keepPosition: keepPosition, completion: completion)
         }
     }
 
@@ -207,12 +210,13 @@ public final class VellumView: NSView {
     /// `page`, for a PDF of pages 1…n) replaces page `page`. The page is parsed and rendered at its
     /// on-screen size off the main thread, then swapped in. Added or removed pages wait for the
     /// complete PDF.
-    public func apply(page: Int, data: Data, pdfPage: Int? = nil, completion: ((Bool) -> Void)? = nil) {
+    public func apply(page: Int, data: Data, pdfPage: Int? = nil, generation: Int = 0,
+                      completion: ((Bool) -> Void)? = nil) {
         let number = pdfPage ?? page
         applyLive(page: page, completion: completion) { _ in
             guard let provider = CGDataProvider(data: data as CFData), let pdf = CGPDFDocument(provider),
                   number >= 1, pdf.numberOfPages >= number else { return nil }
-            return SourcePage(document: pdf, number: number)
+            return SourcePage(document: pdf, number: number, origin: .live(generation))
         }
     }
 
@@ -224,6 +228,12 @@ public final class VellumView: NSView {
         applyLive(page: page, completion: completion) { fonts in
             guard let list = try? DisplayList(data: data, fonts: fonts), !list.fallback else { return nil }
             return SourcePage(list: list, number: page)
+        }
+    }
+
+    public func apply(livePage: SourcePage, completion: ((Bool) -> Void)? = nil) {
+        applyLive(page: livePage.number, completion: completion) { _ in
+            livePage.list?.fallback == false ? livePage : nil
         }
     }
 
@@ -263,7 +273,7 @@ public final class VellumView: NSView {
             // have moved in the source (a line inserted above) or its links changed: the new
             // page replaces the old one without a render (images are keyed by fingerprint).
             if source.fingerprint != 0, old.fingerprint == source.fingerprint {
-                if old.anchors == source.anchors, old.list?.lines == source.list?.lines, old.list?.linkOps == source.list?.linkOps,
+                if old.origin == source.origin, old.anchors == source.anchors, old.list?.lines == source.list?.lines, old.list?.linkOps == source.list?.linkOps,
                    old.list?.fonts.files == source.list?.fonts.files {
                     DispatchQueue.main.async { completion?(false) }
                     return

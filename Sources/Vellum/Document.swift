@@ -1,12 +1,22 @@
 import CoreGraphics
 import Foundation
 
+/// Travels with the page through asynchronous loading, live patches and selection.
+public enum PageOrigin: Equatable, Sendable {
+    case built(Int)
+    case comparison(Int)
+    case live(Int)
+}
+
 /// One page as Vellum knows it: a page of a PDF, or a page display list sent by the live engine.
 /// Immutable apart from lazily computed facts (text, links, lightness), which are thread-safe.
 /// The page keeps its document alive.
 public final class SourcePage: @unchecked Sendable {
     /// The PDF page, when the page comes from a PDF.
     public let pdf: CGPDFPage?
+    public let origin: PageOrigin
+    /// The display list paired with a complete live PDF, used for source lookup only.
+    let glyphPage: SourcePage?
     public let document: CGPDFDocument?
     /// 1-based number of the page in `document`.
     public let number: Int
@@ -41,7 +51,7 @@ public final class SourcePage: @unchecked Sendable {
             guard let end = anchors[span + ".e"] else { continue }
             let dy = start.y - point.y
             if abs(start.y - end.y) < 1 {
-                guard point.x >= start.x - 1, point.x <= end.x + 1, (-10...3).contains(dy) else { continue }
+                guard end.x > start.x, point.x >= start.x - 1, point.x <= end.x + 1, (-10...3).contains(dy) else { continue }
             } else {
                 guard point.y <= start.y + 10, point.y >= end.y - 3,
                       point.y < start.y - 3 || point.x >= start.x - 1,
@@ -57,7 +67,10 @@ public final class SourcePage: @unchecked Sendable {
     private var _text: PageText?
     private var _links: [PageLink]?
 
-    public init?(document: CGPDFDocument, number: Int, fingerprint: Int? = nil, anchors: [String: CGPoint] = [:]) {
+    public init?(document: CGPDFDocument, number: Int, fingerprint: Int? = nil, anchors: [String: CGPoint] = [:],
+                 origin: PageOrigin = .built(0), glyphPage: SourcePage? = nil) {
+        self.origin = origin
+        self.glyphPage = glyphPage
         self.anchors = anchors
         guard let page = document.page(at: number) else { return nil }
         pdf = page
@@ -71,7 +84,9 @@ public final class SourcePage: @unchecked Sendable {
         rotation = Int(page.rotationAngle)
     }
 
-    public init(list: DisplayList, number: Int) {
+    public init(list: DisplayList, number: Int, generation: Int = 0) {
+        origin = .live(generation)
+        glyphPage = nil
         pdf = nil
         document = nil
         self.number = number
@@ -147,7 +162,7 @@ public final class VellumDocument: @unchecked Sendable {
     }
 
     /// Opens PDF data (copied in memory: the file can be rewritten by TeX meanwhile).
-    public convenience init?(data: Data) {
+    public convenience init?(data: Data, origin: PageOrigin = .built(0), glyphPages: [Int: SourcePage] = [:]) {
         guard let provider = CGDataProvider(data: data as CFData), let pdf = CGPDFDocument(provider),
               pdf.numberOfPages > 0 else { return nil }
         var pages: [SourcePage] = []
@@ -155,7 +170,8 @@ public final class VellumDocument: @unchecked Sendable {
         pages.reserveCapacity(pdf.numberOfPages)
         for n in 1...pdf.numberOfPages {
             guard let dict = pdf.page(at: n)?.dictionary,
-                  let page = SourcePage(document: pdf, number: n, anchors: anchors[dict] ?? [:]) else { return nil }
+                  let page = SourcePage(document: pdf, number: n, anchors: anchors[dict] ?? [:],
+                                        origin: origin, glyphPage: glyphPages[n]) else { return nil }
             pages.append(page)
         }
         self.init(pages: pages, pdf: pdf)

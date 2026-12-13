@@ -23,6 +23,55 @@ struct PDFSyncTarget: Equatable {
 }
 
 enum SyncTeX {
+    /// A failed or in-progress build can overwrite either file without advancing
+    /// the viewer's generation. Check both again after the subprocess exits.
+    struct Map: Equatable, Sendable {
+        private struct Stamp: Equatable, Sendable {
+            let modified: Date
+            let inode: UInt64
+            let size: UInt64
+
+            init?(_ file: URL) {
+                guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+                      let date = attributes[.modificationDate] as? Date,
+                      let number = attributes[.systemFileNumber] as? UInt64,
+                      let bytes = attributes[.size] as? UInt64, bytes > 0 else { return nil }
+                modified = date
+                inode = number
+                size = bytes
+            }
+        }
+
+        private let document: Stamp
+        private let sidecar: Stamp
+
+        init?(pdf: URL) {
+            guard let document = Stamp(pdf),
+                  let sidecar = Stamp(pdf.deletingPathExtension().appendingPathExtension("synctex.gz")),
+                  sidecar.modified >= document.modified else { return nil }
+            self.document = document
+            self.sidecar = sidecar
+        }
+    }
+
+    static func lookup(_ click: SourceClick, main: URL, pdf: URL, shown: ProjectModel.DisplayedPDF?,
+                       build: Int, running: Bool) -> (hint: (URL, Int)?, reason: String) {
+        switch click.origin {
+        case .live:
+            let hint = sourceHint(click, main: main, pdf: pdf)
+            return (hint, hint == nil ? "live-no-glyph" : "glyph")
+        case .built(let generation):
+            guard !running else { return (nil, "building") }
+            guard generation == build else { return (nil, "stale-build") }
+        case .comparison: break
+        }
+        guard let shown, shown.origin == click.origin, shown.url == pdf else { return (nil, "different-page") }
+        guard let map = shown.map, Map(pdf: pdf) == map else { return (nil, "missing-or-changed-map") }
+        let hint = sourceHint(click, main: main, pdf: pdf)
+        guard Map(pdf: pdf) == map else { return (nil, "map-replaced") }
+        return (hint, hint == nil ? "synctex-unresolved" : "synctex")
+    }
+
     /// Source line (0-based) → PDF location.
     static func forward(pdf: URL, file: URL, line: Int, column: Int) -> PDFSyncTarget? {
         let out = run(["view", "-i", "\(line + 1):\(max(column, 0)):\(file.path)", "-o", pdf.path],
@@ -46,10 +95,11 @@ enum SyncTeX {
     }
 
     static func sourceHint(_ click: SourceClick, main: URL, pdf: URL) -> (URL, Int)? {
-        if let path = click.sourceFile, let line = click.sourceLine {
+        if case .live = click.origin, let path = click.sourceFile, let line = click.sourceLine, line > 0 {
             let file = URL(fileURLWithPath: path, relativeTo: main.deletingLastPathComponent())
             return (file.standardizedFileURL, max(0, line - 1))
         }
+        if case .live = click.origin { return nil }
         let point = click.wordPoint ?? CGPoint(x: click.x, y: click.y)
         return backward(pdf: pdf, page: click.page + 1, x: point.x, y: point.y)
     }
@@ -104,7 +154,7 @@ struct PDFPane: View {
                 let dark = model.pdfDarkPages ?? (colorScheme == .dark)
                 let reading = model.pdfReadingMode
                 let document = model.document
-                VellumPane(document: document, url: shown.url, generation: shown.generation, livePage: model.live.pageUpdate,
+                VellumPane(document: document, shown: shown, livePage: model.live.pageUpdate,
                            comparison: model.comparison, dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
                            fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { model.syncFromPDF($0) },
                            onSelect: { anchor in
@@ -184,8 +234,7 @@ struct PDFPane: View {
 /// The PDF pages, drawn by Vellum (no PDFKit).
 private struct VellumPane: NSViewRepresentable {
     let document: ProjectDocument
-    let url: URL
-    let generation: Int
+    let shown: ProjectModel.DisplayedPDF
     var livePage: Sprig.PageUpdate?
     let comparison: PDFComparison
     let dark: Bool
@@ -235,10 +284,11 @@ private struct VellumPane: NSViewRepresentable {
         view.dark = dark
         view.setReadingMode(reading)
         let c = context.coordinator
-        if c.generation != generation || c.url != url {
-            c.generation = generation
-            c.url = url
-            view.load(url: url, keepPosition: true) { [weak view] in
+        if c.generation != shown.generation || c.url != shown.url {
+            c.generation = shown.generation
+            c.url = shown.url
+            let maps = shown.url == document.live.fullPDF ? document.live.glyphPages : [:]
+            view.load(url: shown.url, origin: shown.origin, glyphPages: maps) { [weak view] in
                 if let position = c.position {
                     view?.restore(position)
                     c.position = nil
@@ -250,14 +300,9 @@ private struct VellumPane: NSViewRepresentable {
             c.liveSerial = livePage.serial
             switch livePage.content {
             case .pdf(let data, let pdfPage):
-                view.apply(page: livePage.page, data: data, pdfPage: pdfPage) { [weak view] _ in refind(view, c) }
-            case .displayList(let data, let fonts):
-                if let fonts, fonts != c.fontTable {
-                    c.fontTable = fonts
-                    view.setFontTable(url: fonts)
-                }
-                // Refused (unreadable list, or nothing to redraw): the complete PDF follows.
-                view.apply(page: livePage.page, displayList: data) { [weak view] _ in refind(view, c) }
+                view.apply(page: livePage.page, data: data, pdfPage: pdfPage, generation: livePage.generation) { [weak view] _ in refind(view, c) }
+            case .displayList(let source):
+                view.apply(livePage: source) { [weak view] _ in refind(view, c) }
             }
         }
         if c.zoomRequest != zoomRequest.id {
@@ -328,7 +373,6 @@ private struct VellumPane: NSViewRepresentable {
         var fitRequest = 0
         var zoomRequest = 0
         var liveSerial = -1
-        var fontTable: URL?
         var findQuery: String?
         var findStep = 0
         var findWasOpen = false

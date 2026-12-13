@@ -45,6 +45,7 @@ final class Compiler {
     private(set) var pdfURL: URL?
     /// Bumped each time a new PDF is produced (the viewer reloads on change).
     private(set) var pdfGeneration = 0
+    private(set) var syncMap: SyncTeX.Map?
     private var pdfDate: Date?
     private(set) var producedPDF = false
     private(set) var lastCommand = ""
@@ -288,7 +289,10 @@ final class Compiler {
             producedPDF = pdfURL != pdf || modified == nil || modified != pdfDate
             pdfURL = pdf
             pdfDate = modified
-            if producedPDF { pdfGeneration += 1 }
+            if producedPDF {
+                pdfGeneration += 1
+                syncMap = status == 0 ? SyncTeX.Map(pdf: pdf) : nil
+            }
         }
         state = (status == 0 && errorCount == 0) ? .succeeded : .failed
         let summary = String(format: "build finished in %.1f s: exit %d, %d errors, %d warnings",

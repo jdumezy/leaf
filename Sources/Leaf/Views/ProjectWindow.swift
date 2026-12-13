@@ -16,15 +16,28 @@ final class ProjectRegistry {
         if let m = models[key] { return m }
         let m = ProjectModel(root: URL(fileURLWithPath: key, isDirectory: true))
         m.previewAllowed = false
+        m.onSourceEdit = { [weak self, weak m] in
+            guard let m, !m.previewAllowed, m.settings.liveCompile, m.mainFile != nil else { return }
+            self?.assignPreview(to: m, reason: "edit")
+        }
         models[key] = m
         return m
     }
 
     func bringForward(_ model: ProjectModel) {
-        for other in models.values where other !== model {
-            other.previewAllowed = false
-            other.stopLivePreview()
-        }
+        // A key window can take an unclaimed preview, never preempt an editor.
+        guard !models.values.contains(where: { $0.previewAllowed }), model.settings.liveCompile,
+              model.mainFile != nil else { return }
+        assignPreview(to: model, reason: "initial")
+    }
+
+    private func assignPreview(to model: ProjectModel, reason: String) {
+        let previous = models.values.first { $0.previewAllowed }
+        previous?.previewAllowed = false
+        previous?.stopLivePreview()
+        let from = previous?.mainFile.map(LeafLog.name) ?? "none"
+        let to = model.mainFile.map(LeafLog.name) ?? "none"
+        LeafLog.event("live preview handover from=\(from) to=\(to) reason=\(reason)")
         model.previewAllowed = true
         model.startLivePreview()
     }
@@ -75,8 +88,6 @@ struct ProjectWindow: View {
                 if ProjectRegistry.shared.claim(root, window: found) {
                     window = found
                     ProjectOpener.shared.closeWelcome()
-                    // Only the project in front keeps a live engine (memory): start it when the
-                    // window comes forward; another project's engine stops then.
                     let model = ProjectRegistry.shared.model(for: root)
                     if found.isKeyWindow { ProjectRegistry.shared.bringForward(model) }
                     keyObserver = NotificationCenter.default.addObserver(

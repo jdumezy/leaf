@@ -19,6 +19,29 @@ final class SourceDiffTests: XCTestCase {
         XCTAssertEqual(mark("one two", "one new two").changes.count, 1)
     }
 
+    func testBlankChangesHaveNoMarkersEvenOnRetry() {
+        for gap in ["\n\n", "\n\\par\n", "\\newline ", "\\quad ", "\\hspace{1em}", "\\textbf{  }", "\\emph{}", "\\( \\)", "\\[ \\]"] {
+            let text = "One " + gap + " two"
+            for (old, new) in [("One two", text), (text, "One two")] {
+                let marked = SourceDiff(head: old, main: false, id: "blank").mark(new, coarse: [0, 1, 2])
+                XCTAssertEqual(marked.text, new)
+                XCTAssertTrue(marked.changes.isEmpty)
+            }
+        }
+        XCTAssertTrue(mark("\\section{Two words}", "\\section{Two\n  words}").changes.isEmpty)
+        XCTAssertTrue(mark("$a+b$", "$a + b$").changes.isEmpty)
+        XCTAssertFalse(mark("", #"\LaTeX{}"#).changes.isEmpty)
+    }
+
+    func testHeadingBarFollowsItsOwnParagraph() throws {
+        let result = mark("Text remains.\n\\section{Old}", "Text remains.\n\\section{New}")
+        let change = try XCTUnwrap(result.changes.first)
+        XCTAssertEqual(result.changes.count, 1)
+        XCTAssertEqual(change.line, 1)
+        XCTAssertTrue(result.text.hasSuffix("\\par\\LeafMark{\(change.destination)}\\section{New}"))
+        XCTAssertTrue(SourceDiff.preamble.contains(#"\AddToHookNext{para/begin}{\LeafAt{#1}\LeafBar}"#))
+    }
+
     func testNestedArguments() {
         let before = #"A \textbf{one \emph{two} \{x\}} end"#
         let after = #"A \textbf{one \emph{three} \{x\}} end"#
@@ -109,7 +132,7 @@ final class SourceDiffTests: XCTestCase {
     func testCoarseRetryOnlyAffectsOneRegion() {
         let diff = SourceDiff(head: "bad\nshared\nold", main: false, id: "f")
         let retry = diff.mark("better\nshared\nnew", coarse: [0])
-        XCTAssertTrue(retry.text.contains(#"\LeafMark{}better"#))
+        XCTAssertTrue(retry.text.contains(#"\LeafMark{leaf.f.0}better"#))
         XCTAssertFalse(retry.text.contains("bad"))
         XCTAssertTrue(retry.text.contains(#"\LeafDel{leaf.f.2}{old}\LeafAt{leaf.f.2.0.s}\LeafAdd{new}"#))
     }

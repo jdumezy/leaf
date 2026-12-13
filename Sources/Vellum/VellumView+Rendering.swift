@@ -57,7 +57,10 @@ extension VellumView {
                 wanted.insert(key)
             }
             present(i, desired: desired, thumb: thumb)
-            if let s = layer.shown { pinned.insert(s) }
+            if let s = layer.shown {
+                if s.content == content { layer.shownPage = page }
+                pinned.insert(s)
+            }
             pinned.formUnion(layer.tileKeys)
         }
         CATransaction.commit()
@@ -164,6 +167,7 @@ extension VellumView {
 
     private func swap(_ i: Int, base: RenderKey, image: RenderedImage, tiles: [(RenderKey, RenderedImage)]) {
         let layer = pageLayers[i]
+        layer.shownPage = pages[i]
         layer.show(base: base, image: image, tiles: tiles)
         onSwap?(i)
     }

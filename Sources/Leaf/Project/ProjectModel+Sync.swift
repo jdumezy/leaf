@@ -75,20 +75,27 @@ extension ProjectModel {
 
     /// Clicks and comments use the same glyph, source snapshot and validation.
     func syncFromPDF(_ click: SourceClick, insertAbove: String? = nil) {
-        guard let pdf = syncPDF, let main = mainFile else { return }
+        guard let main = mainFile else { return }
+        let pdf = syncPDF ?? compiler.buildDirectory.appendingPathComponent(main.deletingPathExtension().lastPathComponent + ".pdf")
+        let shown = displayedPDF, build = compiler.pdfGeneration, running = compiler.isRunning
         let root = root, buffers = dirtyTexts, bib = bib, current = document
         let stage = comparison.displayedBuild?.source.standardizedFileURL
         DispatchQueue.global(qos: .userInitiated).async {
-            let hint = SyncTeX.sourceHint(click, main: main, pdf: pdf)
-            let original = hint.map { file, line in
+            let lookup = SyncTeX.lookup(click, main: main, pdf: pdf, shown: shown, build: build, running: running)
+            let original = lookup.hint.map { file, line in
                 guard let stage, file.path.hasPrefix(stage.path + "/") else { return (file, line) }
                 return (root.appendingPathComponent(String(file.path.dropFirst(stage.path.count + 1))), line)
             }
             let resolver = SourceResolver(root: root, main: main, pdf: pdf, buffers: buffers, bib: bib)
             let target = resolver.resolve(click, hint: original)
-            let path = target?.fallback == true ? "fallback" : (click.sourceFile == nil ? "synctex" : "live")
-            let destination = target.map { "\(LeafLog.name($0.file)):\($0.line + 1)" } ?? "unresolved"
-            LeafLog.event("PDF→source page=\(click.page + 1) point=(\(click.x),\(click.y)) path=\(path) target=\(destination.debugDescription) found=\(target?.found == true)")
+            let path = target?.fallback == true || original == nil ? "words" : lookup.reason
+            func location(_ file: URL, _ line: Int) -> String { "\(LeafLog.name(file)):\(line + 1)" }
+            let destination = target.map { location($0.file, $0.line) } ?? "unresolved"
+            let hint = original.map(location) ?? "none"
+            let reason = resolver.reason(for: target, hint: original)
+            LeafLog.event("PDF→source page=\(click.page + 1) point=(\(click.x),\(click.y)) source=\(click.origin) " +
+                          "build=\(build) display=\(shown?.generation ?? -1) map=\(lookup.reason) hint=\(hint.debugDescription) " +
+                          "path=\(path) reason=\(reason) target=\(destination.debugDescription) found=\(target?.found == true) resolved=\(target != nil)")
             DispatchQueue.main.async {
                 guard self.document === current else { return }
                 guard let target else {
