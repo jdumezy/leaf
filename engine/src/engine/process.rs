@@ -10,13 +10,26 @@ use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
+
+// Reload and open replace the Engine but reuse its message queue. The retired
+// runner's reader and waiter may still send pages or RootExit after shutdown.
+fn next_epoch() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[test]
+fn replacement_runners_have_distinct_epochs() {
+    assert_ne!(next_epoch(), next_epoch());
+}
 
 impl Engine {
     /// Start (or restart) the root lualatex with the current texts.
     pub(super) fn spawn_root(&mut self) -> Result<(), String> {
         self.kill_all();
-        self.epoch += 1;
+        self.epoch = next_epoch();
         self.generation += 1;
         let live = self.cfg.live.clone();
         if live.exists() {
@@ -66,7 +79,7 @@ impl Engine {
             .arg(format!("--lua={}", self.cfg.script.display()))
             .arg("--interaction=nonstopmode")
             .arg("--file-line-error")
-            .arg(format!("--output-directory={}", live.display()))
+            .arg(format!("--output-directory={}", self.cfg.live.display()))
             .arg(&name)
             .current_dir(&dir)
             .env(

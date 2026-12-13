@@ -104,11 +104,23 @@ final class ProjectModel {
     @ObservationIgnored var cryptobibChecking = false
 
     // Derived
-    let comparison: PDFComparison
-    var mainFile: URL? {
-        didSet { if oldValue != mainFile { comparison.refresh() } }
-    }
-    private(set) var outline: [OutlineItem] = []
+    var index: MainFile
+    var defaultDocument: URL?
+    // Keep build paths fixed for this window's lifetime, even when the
+    // user chooses a different default for the next open.
+    var initialDefault: URL?
+    var document: ProjectDocument
+    @ObservationIgnored var inactive: [URL: ProjectDocument] = [:]
+    @ObservationIgnored var recentDocuments: [URL] = []
+    @ObservationIgnored var restoringTabs = true
+    @ObservationIgnored var previewAllowed = true
+    let documentSwitch = DocumentSwitch()
+    var pinned = false
+    var comparison: PDFComparison { document.comparison }
+    var compiler: Compiler { document.compiler }
+    var live: Sprig { document.live }
+    var mainFile: URL? { compiler.mainFile }
+    var outline: [OutlineItem] { document.outline }
     /// Every `% TODO / FIX / AI / COMMENT` in the project's .tex files, in file order.
     private(set) var taggedComments: [TaggedComment] = []
     var tagFilter: CommentTag?
@@ -131,8 +143,6 @@ final class ProjectModel {
     var bibEntryCount = 0
     private(set) var statusMessage: String?
 
-    let compiler: Compiler
-    let live: Sprig
     let git: GitService
 
     /// The PDF on screen: latexmk's, or the live engine's when that is newer. `generation` changes
@@ -141,9 +151,12 @@ final class ProjectModel {
         var url: URL
         var generation: Int
     }
-    var displayedPDF: DisplayedPDF?
+    var displayedPDF: DisplayedPDF? {
+        get { document.displayedPDF }
+        set { document.displayedPDF = newValue }
+    }
     var displayCounter = 0
-    var lastShownBuild = -1
+    @ObservationIgnored var previewRetry: DispatchWorkItem?
     var idleCompileWork: DispatchWorkItem?
     let bib = BibIndex()
 
@@ -159,33 +172,29 @@ final class ProjectModel {
     init(root: URL) {
         self.root = root
         LeafLog.event("opened project \(root.path)")
-        self.settings = ProjectSettings.load(from: root)
+        let settings = ProjectSettings.load(from: root)
+        self.settings = settings
         self.pdfDarkPages = UserDefaults.standard.object(forKey: "pdfDarkPages:" + root.path) as? Bool
         self.pdfReadingMode = UserDefaults.standard.bool(forKey: "pdfReadingMode:" + root.path)
-        self.tree = FileNode.scan(root)
-        self.comparison = PDFComparison(root: root)
-        self.compiler = Compiler(root: root)
-        self.live = Sprig(project: root)
+        let tree = FileNode.scan(root)
+        self.tree = tree
+        let index = MainFile(tree: tree)
+        self.index = index
+        let main = index.defaultFile(in: root, settings: settings)
+        defaultDocument = main
+        initialDefault = main
+        document = ProjectDocument(root: root, main: main, defaultDocument: main, settings: settings)
         self.git = GitService(root: root)
-        compiler.engine = settings.engine
-        compiler.comparisonRun = { [weak self] in
-            guard let self, self.comparison.active, !self.live.isRunning else { return false }
-            self.comparison.fallback()
-            return true
-        }
-        live.onFallback = { [weak self] in self?.comparison.fallback() }
-        live.onError = { [weak self] file, line in self?.comparison.typesetError(file: file, line: line) }
-        compiler.onFinish = { [weak self] in self?.buildFinished() }
-        live.onFullPDF = { [weak self] in self?.liveProducedPDF() }
-        detectMainFile()
+        connectDocument()
+        if let main { recentDocuments = [main] }
         restoreTabs()
+        restoringTabs = false
         watcher = FileWatcher(root: root) { [weak self] urls in self?.filesChanged(urls) }
         reindexBibliographies()
         checkCryptobib()
         reconcileEPrintImports()
         recomputeOutline()
         compiler.run(clean: false)
-        comparison.open(self)
     }
 
     // MARK: Diagnostic holds
@@ -399,10 +408,11 @@ final class ProjectModel {
             DispatchQueue.main.async {
                 defer { completion?() }
                 guard let self, self.analysisRevision == revision, self.mainFile == main else { return }
-                self.outline = outline
+                self.document.outline = outline
                 self.taggedComments = tags
                 self.macros = macros
                 self.analysisJob = nil
+                self.updateDocuments(result.index)
             }
         }
         analysisJob = job
@@ -430,18 +440,17 @@ final class ProjectModel {
     // MARK: Misc
 
     private func settingsChanged(from old: ProjectSettings) {
+        guard settings != old else { return }
         settings.save(to: root)
+        if settings.mainFile != old.mainFile {
+            defaultDocument = index.defaultFile(in: root, settings: settings)
+        }
         if settings.engine != old.engine {
             compiler.engine = settings.engine
-            live.reset()
-            if comparison.active {
-                comparison.restart()
-                return
-            }
-            compiler.run(clean: true)
+            refreshEngineChoice()
         }
-        if settings.mainFile != old.mainFile { live.reset(); detectMainFile() }
         if settings.liveCompile != old.liveCompile {
+            idleCompileWork?.cancel()
             if comparison.active { comparison.restart() }
             else if !settings.liveCompile { live.stop() }
             else { startLivePreview() }

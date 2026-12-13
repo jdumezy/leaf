@@ -84,10 +84,6 @@ enum HeadlessBuild {
     }
 
     static func mainFile(in root: URL, settings: ProjectSettings) -> URL? {
-        if let rel = settings.mainFile {
-            let url = root.appendingPathComponent(rel)
-            if FileManager.default.fileExists(atPath: url.path) { return url }
-        }
-        return MainFile.detect(in: FileNode.scan(root))
+        MainFile(tree: FileNode.scan(root)).defaultFile(in: root, settings: settings)
     }
 }

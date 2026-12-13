@@ -90,11 +90,11 @@ private struct FileRow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 0)
-            if node.url == model.mainFile {
+            if node.url.standardizedFileURL == model.defaultDocument {
                 Image(systemName: "star.fill")
                     .font(.caption2)
                     .foregroundStyle(.yellow)
-                    .help("Main file")
+                    .help("Default document")
             }
             let errors = model.compileDiagnostics(for: node.url).filter { $0.severity == .error }.count
             if errors > 0 {
@@ -119,8 +119,8 @@ private struct FileRow: View {
             Button("New Folder") { model.beginNewItem(folder: true, in: folder) }
             Divider()
             Button("Rename…") { model.renameTarget = node.url }
-            if node.url.pathExtension == "tex" {
-                Button("Set as Main File") { model.setMainFile(node.url) }
+            if model.index.documents.contains(node.url.standardizedFileURL) {
+                Button("Set as Default Document") { model.setMainFile(node.url.standardizedFileURL) }
             }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([node.url]) }
             Divider()

@@ -41,6 +41,7 @@ extension ProjectModel {
         }
         if selectedFile != url { LeafLog.note("tab \(url.lastPathComponent)") }
         selectedFile = url
+        followTab()
         lintDiagnostics = []
         scheduleAnalysis()
         saveTabs()
@@ -147,13 +148,16 @@ extension ProjectModel {
         }
     }
 
+    func projectPath(_ file: URL) -> String {
+        String(file.standardizedFileURL.path.dropFirst(root.standardizedFileURL.path.count + 1))
+    }
+
     private var tabsKey: String { "openTabs:" + root.path }
 
     private func saveTabs() {
-        let prefix = root.path + "/"
-        let relative = openTabs.map { String($0.path.dropFirst(prefix.count)) }
+        let relative = openTabs.map(projectPath)
         UserDefaults.standard.set(relative, forKey: tabsKey)
-        UserDefaults.standard.set(selectedFile.map { String($0.path.dropFirst(prefix.count)) }, forKey: tabsKey + ":selected")
+        UserDefaults.standard.set(selectedFile.map(projectPath), forKey: tabsKey + ":selected")
     }
 
     func restoreTabs() {
@@ -163,7 +167,9 @@ extension ProjectModel {
             let url = root.appendingPathComponent(rel).standardizedFileURL
             if FileManager.default.fileExists(atPath: url.path) { select(url) }
         }
-        if let selected, case let url = root.appendingPathComponent(selected).standardizedFileURL,
+        if index.documents.count > 1, let mainFile {
+            select(mainFile)
+        } else if let selected, case let url = root.appendingPathComponent(selected).standardizedFileURL,
            openTabs.contains(url) {
             select(url)
         } else if let main = mainFile {
@@ -201,12 +207,18 @@ extension ProjectModel {
         }
         if treeChanged {
             tree = FileNode.scan(root)
-            if mainFile == nil || !FileManager.default.fileExists(atPath: mainFile!.path) { detectMainFile() }
         }
         if bibChanged { reindexBibliographies() }
         let analysisInputChanged = treeChanged && urls.contains { ["tex", "sty", "ltx"].contains($0.pathExtension.lowercased()) }
-        if reloaded || analysisInputChanged { scheduleAnalysis() }
-        if analysisInputChanged && comparison.active { comparison.refresh(retry: true) }
+        let paths = Set(urls.map(\.standardizedFileURL))
+        if paths.contains(where: { ["latexmkrc", ".latexmkrc"].contains($0.lastPathComponent) || $0 == mainFile }) {
+            refreshEngineChoice()
+        }
+        let sourcesChanged = treeChanged && Set(texFiles) != index.texFiles
+        if reloaded || analysisInputChanged || sourcesChanged { scheduleAnalysis() }
+        if let mainFile, comparison.active, paths.contains(where: { buffers[$0] == nil && index.files(for: mainFile).contains($0) }) {
+            comparison.refresh()
+        }
         if reloaded && settings.liveCompile && !comparison.active { compiler.run(clean: false, automatic: true) }
         git.refresh()
     }
@@ -267,8 +279,12 @@ extension ProjectModel {
         }
         LeafLog.event("moved \(url.path) to \(target.path)")
         fileVanished(url, movedTo: target)
-        if mainFile == url { mainFile = target; compiler.mainFile = target }
         tree = FileNode.scan(root)
+        if let old = defaultDocument, old == url || old.path.hasPrefix(url.path + "/") {
+            let moved = URL(fileURLWithPath: target.path + old.path.dropFirst(url.path.count))
+            settings.mainFile = projectPath(moved)
+        }
+        scheduleAnalysis()
     }
 
     /// Copies files dropped from Finder into a folder of the project.
@@ -290,6 +306,7 @@ extension ProjectModel {
             try? FileManager.default.copyItem(at: source, to: target)
         }
         tree = FileNode.scan(root)
+        scheduleAnalysis()
     }
 
     func moveToTrash(_ url: URL) {
@@ -301,27 +318,12 @@ extension ProjectModel {
         LeafLog.event("moved \(url.path) to the Trash")
         fileVanished(url)
         tree = FileNode.scan(root)
-        if mainFile == url { detectMainFile() }
+        scheduleAnalysis()
     }
 
     func setMainFile(_ url: URL) {
-        settings.mainFile = url.path.replacingOccurrences(of: root.path + "/", with: "")
-        detectMainFile()
-        recomputeOutline()
-        compiler.run(clean: false)
-    }
-
-    func detectMainFile() {
-        if let rel = settings.mainFile {
-            let url = root.appendingPathComponent(rel).standardizedFileURL
-            if FileManager.default.fileExists(atPath: url.path) {
-                mainFile = url
-                compiler.mainFile = url
-                return
-            }
-        }
-        mainFile = MainFile.detect(in: tree)
-        compiler.mainFile = mainFile
+        guard index.documents.contains(url) else { return }
+        settings.mainFile = projectPath(url)
     }
 
     func text(of url: URL) -> String? {

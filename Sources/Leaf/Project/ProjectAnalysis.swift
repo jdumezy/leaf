@@ -4,6 +4,7 @@ import Foundation
 final class ProjectAnalysis {
     private let mainFile: URL?
     private let readFile: (URL) -> String?
+    private(set) var index = MainFile()
     private var texts: [URL: String] = [:]
     private(set) var outline: [OutlineItem] = []
     private(set) var tags: [TaggedComment] = []
@@ -12,6 +13,7 @@ final class ProjectAnalysis {
     init(mainFile: URL?, texFiles: [URL], tree: FileNode, readFile: @escaping (URL) -> String?) {
         self.mainFile = mainFile
         self.readFile = readFile
+        index = MainFile(tree: tree, read: read)
         tags = texFiles.flatMap { TaggedComment.scan(read($0) ?? "", file: $0) }
         guard let mainFile, let text = read(mainFile) else { return }
         var visited = Set<URL>()
@@ -19,7 +21,10 @@ final class ProjectAnalysis {
         // Keep the original macro precedence, with the main file last.
         let styles = tree.allFiles.filter { $0.url.pathExtension == "sty" }
             .compactMap { try? String(contentsOf: $0.url, encoding: .utf8) }
-        let others = texFiles.filter { $0 != mainFile }.compactMap(read)
+        // The macro scanner stops at the first document body. Another
+        // root's preamble must never mask this document's definitions.
+        let inputs = index.files(for: mainFile)
+        let others = texFiles.filter { $0 != mainFile && (index.documents.count <= 1 || inputs.contains($0)) }.compactMap(read)
         let all = (styles + others + [text]).joined(separator: "\n")
         macros = Core.macros(Core.utf16(all as NSString))
     }
@@ -39,18 +44,14 @@ final class ProjectAnalysis {
         // Includes, in order, with their offsets. TeX resolves \input paths against the main
         // file's folder (its working directory); the including file's folder is a fallback.
         var includes: [(offset: Int, url: URL)] = []
-        let regex = /\\(?:input|include|subfile)\{([^}]+)\}/
-        let bases = [mainFile?.deletingLastPathComponent(), file.deletingLastPathComponent()].compactMap { $0 }
         var location = 0
         while location < ns.length {
             let range = ns.lineRange(for: NSRange(location: location, length: 0))
             let line = ns.substring(with: range)
-            let code = line.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-            for match in code.matches(of: regex) {
-                var name = String(match.1).trimmingCharacters(in: .whitespaces)
-                if (name as NSString).pathExtension.isEmpty { name += ".tex" }
-                let offset = range.location + (String(line[..<match.range.lowerBound]) as NSString).length
-                if let url = bases.lazy.map({ $0.appendingPathComponent(name).standardizedFileURL })
+            let code = SourceResolver.code(line)
+            for (name, start) in MainFile.includes(in: code) {
+                let offset = range.location + start.utf16Offset(in: line)
+                if let url = MainFile.paths(name, main: mainFile ?? file, file: file)
                     .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
                     includes.append((offset, url))
                 }

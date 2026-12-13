@@ -22,11 +22,11 @@ extension ProjectModel {
         let caret = min(buffer.selectedRange.location, ns.length)
         let line = ns.substring(to: caret).components(separatedBy: "\n").count - 1
         let lineStart = ns.lineRange(for: NSRange(location: caret, length: 0)).location
-        let file = syncInput(buffer.url)
+        let file = syncInput(buffer.url), current = document
         if layout == .tex { layout = .split }
         DispatchQueue.global(qos: .userInitiated).async {
             let target = SyncTeX.forward(pdf: pdf, file: file, line: line, column: caret - lineStart)
-            DispatchQueue.main.async { if let target { self.pdfSyncTarget = target } }
+            DispatchQueue.main.async { if self.document === current, let target { self.pdfSyncTarget = target } }
         }
     }
 
@@ -76,7 +76,7 @@ extension ProjectModel {
     /// Clicks and comments use the same glyph, source snapshot and validation.
     func syncFromPDF(_ click: SourceClick, insertAbove: String? = nil) {
         guard let pdf = syncPDF, let main = mainFile else { return }
-        let root = root, buffers = dirtyTexts, bib = bib
+        let root = root, buffers = dirtyTexts, bib = bib, current = document
         let stage = comparison.displayedBuild?.source.standardizedFileURL
         DispatchQueue.global(qos: .userInitiated).async {
             let hint = SyncTeX.sourceHint(click, main: main, pdf: pdf)
@@ -90,6 +90,7 @@ extension ProjectModel {
             let destination = target.map { "\(LeafLog.name($0.file)):\($0.line + 1)" } ?? "unresolved"
             LeafLog.event("PDF→source page=\(click.page + 1) point=(\(click.x),\(click.y)) path=\(path) target=\(destination.debugDescription) found=\(target?.found == true)")
             DispatchQueue.main.async {
+                guard self.document === current else { return }
                 guard let target else {
                     self.flash("Couldn’t find where that text comes from in the source.")
                     return

@@ -66,6 +66,17 @@ final class Sprig {
 
     /// The one engine running (memory: about 0.5–0.7 GB). Starting another stops it.
     private static weak var active: Sprig?
+    private static var retiring: Process?
+    private var engineDescription = "LuaLaTeX"
+
+    /// Closing stdin is asynchronous. Wait for the old host to finish tearing
+    /// down its snapshot tree before launching another, without blocking UI.
+    func prepareToStart() -> Bool {
+        if let other = Self.active, other !== self { other.stop() }
+        if Self.retiring?.isRunning == true { return false }
+        Self.retiring = nil
+        return true
+    }
     /// After memory pressure, engines stay off for a while instead of restarting at once.
     private static var pausedUntil = Date.distantPast
     private static let memoryWatch: DispatchSourceMemoryPressure = {
@@ -109,22 +120,25 @@ final class Sprig {
         state = .off
         unexpectedExits = 0
         permanent = false
+        pausedForMemory = false
         failures = 0
     }
 
     /// The fallback was temporary (memory, a broken preamble, the engine stopping): the live
-    /// preview tries again after the next build without errors, up to three times in a row.
+    /// preview tries again after a new successful typesetting, up to three times in a row.
     var canRetry: Bool {
         if case .fallback = state { return !permanent && failures < 3 }
         return false
     }
 
     /// A build without errors finished: leave a temporary fallback so the next start can run.
-    func retryIfPossible() {
-        guard canRetry, Date() > Self.pausedUntil else { return }
+    func retryIfPossible(changed: Bool) {
+        guard canRetry, Date() > Self.pausedUntil, changed || pausedForMemory else { return }
+        pausedForMemory = false
         state = .off
     }
 
+    private var pausedForMemory = false
     private var permanent = false
     private var failures = 0
     /// A run that stayed live a while clears earlier failures: only quick repeats give up.
@@ -132,7 +146,7 @@ final class Sprig {
 
     // MARK: Starting and stopping
 
-    func start(root: URL, main: URL, engine: TeXEngine, aux: URL, buffers: [URL: String], pages: Int) {
+    func start(root: URL, main: URL, choice: Compiler.EngineChoice, aux: URL, buffers: [URL: String], pages: Int) {
         guard !isRunning, Date() > Self.pausedUntil else { return }
         if case .fallback = state { return }
         guard let helper = Self.helper else {
@@ -141,8 +155,9 @@ final class Sprig {
             return
         }
         _ = Self.memoryWatch
-        LeafLog.event("live preview starting: \(LeafLog.name(main)) with \(engine)")
-        if let other = Self.active, other !== self { other.stop() }
+        let mode = choice.liveMode == .pdflatex ? "LuaLaTeX with pdfTeX compatibility" : "LuaLaTeX"
+        engineDescription = "\(mode) (final build: \(choice.description))"
+        LeafLog.event("live preview starting: \(LeafLog.name(main)) with \(engineDescription)")
         Self.active = self
 
         try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
@@ -176,6 +191,7 @@ final class Sprig {
         process = p
         input = stdin.fileHandleForWriting
         stopping = false
+        lastEditAt = nil
         newestGeneration = -1
         reloadSent = false
         state = .starting
@@ -183,7 +199,7 @@ final class Sprig {
         var open: [String: Any] = [
             "open": root.path,
             "main": main.path,
-            "engine": engine.rawValue,
+            "engine": choice.liveMode.rawValue,
             "aux": aux.path,
             "live": copies.appendingPathComponent("engine", isDirectory: true).path,
             // The engine spaces its snapshots over the document (and keeps 16 by default).
@@ -209,6 +225,7 @@ final class Sprig {
         session = nil
         pageUpdate = nil
         guard let p = process else { return }
+        Self.retiring = p
         stopping = true
         send(["close": true])
         let pipe = input
@@ -224,10 +241,11 @@ final class Sprig {
     }
 
     fileprivate func fallBack(_ reason: String, counts: Bool = true) {
-        LeafLog.event("live preview off: \(reason)")
+        LeafLog.event("live preview off: \(engineDescription): \(reason)")
         stop()
-        state = .fallback(reason)
+        state = .fallback("\(engineDescription): \(reason)")
         // Shell escape is refused on purpose and won't change by retrying.
+        pausedForMemory = !counts
         permanent = reason.contains("shell escape")
         if let since = liveSince, Date().timeIntervalSince(since) > 120 { failures = 0 }
         liveSince = nil
@@ -276,7 +294,8 @@ final class Sprig {
 
     /// After a latexmk build: restart with its fresh .aux/.bbl (labels, citations).
     func reload(aux: URL) {
-        guard state == .live else { return }
+        guard isRunning else { return }
+        LeafLog.event("live preview reloading: reference files changed, \(engineDescription)")
         reloadSent = true
         send(["reload": true, "aux": aux.path])
     }

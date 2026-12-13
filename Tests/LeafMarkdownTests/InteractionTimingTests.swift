@@ -42,7 +42,7 @@ final class InteractionTimingTests: XCTestCase {
         // Start with an empty root so no compiler or network indexing service runs.
         let model = ProjectModel(root: try scratch())
         model.tree = FileNode.scan(project)
-        model.mainFile = try XCTUnwrap(MainFile.detect(in: model.tree))
+        model.compiler.mainFile = try XCTUnwrap(MainFile.detect(in: model.tree))
         let main = try XCTUnwrap(model.mainFile)
         model.buffers[main] = try XCTUnwrap(TextBuffer(url: main))
         var sync = Samples(), total = Samples()
@@ -199,10 +199,10 @@ extension InteractionTimingTests {
         let dir = try scratch()
         let main = dir.appendingPathComponent("main.tex")
         let part = dir.appendingPathComponent("part.tex")
-        try "\\input{part}\n\\section{Last}\n\\newcommand{\\test}{main}\n".write(to: main, atomically: true, encoding: .utf8)
+        try "\\documentclass{article}\n\\newcommand{\\test}{main}\n\\begin{document}\n\\input{part}\n\\section{Last}\n".write(to: main, atomically: true, encoding: .utf8)
         try "\\section{First}\n".write(to: part, atomically: true, encoding: .utf8)
         model.tree = FileNode.scan(dir)
-        model.mainFile = main
+        model.compiler.mainFile = main.standardizedFileURL
         let buffer = try XCTUnwrap(TextBuffer(url: part))
         model.buffers[part.standardizedFileURL] = buffer
         model.recomputeOutline()

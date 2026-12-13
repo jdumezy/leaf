@@ -69,6 +69,19 @@ final class ViewTests: XCTestCase {
         XCTAssertEqual(swaps, [])
     }
 
+    func testRestoreDocumentPositionInAnotherPane() throws {
+        let (first, _) = try loaded(Fixtures.article)
+        first.setZoom(1.7)
+        first.scrollView.contentView.scroll(to: CGPoint(x: 20, y: 900))
+        let position = try XCTUnwrap(first.position)
+        let (second, _) = try loaded(Fixtures.article)
+        second.restore(position)
+        XCTAssertFalse(second.fitsWidth)
+        XCTAssertEqual(second.zoom, first.zoom)
+        XCTAssertEqual(second.visibleArea.minX, first.visibleArea.minX, accuracy: 0.5)
+        XCTAssertEqual(second.visibleArea.minY, first.visibleArea.minY, accuracy: 0.5)
+    }
+
     func testFullReloadKeepsUnchangedPagesZoomAndPosition() throws {
         let (view, _) = try loaded(Fixtures.article)
         waitSharp(view, pages: [0, 1])

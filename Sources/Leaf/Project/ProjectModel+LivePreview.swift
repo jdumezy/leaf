@@ -20,19 +20,18 @@ extension ProjectModel {
             // While the live preview runs, a build started by a pause in typing only refreshes its
             // references (reload below): swapping its PDF in would redraw every page for nothing
             // (and, for pdfLaTeX projects, flip between two typesettings). Run and ⌘S do show it.
-            let quietBuild = live.state == .live && compiler.diagnosticsAreAutomatic && displayedPDF != nil
-            if !typedSince, !quietBuild, displayedPDF?.url != pdf || compiler.pdfGeneration != lastShownBuild {
-                lastShownBuild = compiler.pdfGeneration
+            let quietBuild = live.isRunning && compiler.diagnosticsAreAutomatic && displayedPDF != nil
+            if !typedSince, !quietBuild, displayedPDF?.url != pdf || compiler.pdfGeneration != document.lastShownBuild {
+                document.lastShownBuild = compiler.pdfGeneration
                 show(pdf)
             }
         }
         guard compiler.state == .succeeded || compiler.pdfURL != nil else { return }
-        if compiler.state == .succeeded { live.retryIfPossible() }
-        if live.state == .live {
-            live.reload(aux: compiler.buildDirectory)
-        } else {
-            startLivePreview()
+        if compiler.state == .succeeded {
+            live.retryIfPossible(changed: compiler.producedPDF || document.liveReferences != compiler.references)
         }
+        refreshEngineChoice(rebuild: false)
+        startLivePreview()
     }
 
     func liveProducedPDF() {
@@ -51,14 +50,52 @@ extension ProjectModel {
         Dictionary(uniqueKeysWithValues: buffers.values.filter(\.isDirty).map { ($0.url, $0.text) })
     }
 
-    /// Starts the live engine for this project if it can run (called after builds and when the
-    /// window comes to the front; only the frontmost project keeps one).
-    func startLivePreview() {
-        guard settings.liveCompile, !live.isRunning, let main = mainFile, compiler.pdfURL != nil else { return }
-        live.start(root: root, main: main, engine: compiler.effectiveEngine(for: main), aux: compiler.buildDirectory,
-                   buffers: comparison.buffers(over: dirtyTexts),
-                   pages: CGPDFDocument(compiler.pdfURL! as CFURL)?.numberOfPages ?? 0)
+    /// Re-evaluate the *effective* choice, including changes to rc and magic
+    /// comments. Changing the setting behind an override is a no-op.
+    func refreshEngineChoice(rebuild: Bool = true) {
+        guard let mainFile else { return }
+        let choice = compiler.choice(for: mainFile)
+        let previous = document.engineChoice
+        if previous != choice { document.engineChoice = choice }
+        guard previous?.title != choice.title else { return }
+        live.reset()
+        if comparison.active { comparison.restart() }
+        else if rebuild { compiler.run(clean: true) }
     }
 
-    func stopLivePreview() { live.stop() }
+    /// Builds, window focus and Compare can all ask for a preview. Reconcile
+    /// with the running session, even before its first page has arrived.
+    func startLivePreview() {
+        previewRetry?.cancel()
+        previewRetry = nil
+        guard previewAllowed, !documentSwitch.pending, settings.liveCompile,
+              let main = mainFile, let pdf = compiler.pdfURL, let choice = document.engineChoice else { return }
+        if live.isRunning {
+            if let references = compiler.references, document.liveReferences != references {
+                document.liveReferences = references
+                live.reload(aux: compiler.buildDirectory)
+            }
+            return
+        }
+        guard live.prepareToStart() else {
+            let retry = DispatchWorkItem { [weak self, weak document] in
+                guard let self, self.document === document else { return }
+                self.startLivePreview()
+                if !self.live.isRunning { self.comparison.fallback() }
+            }
+            previewRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: retry)
+            return
+        }
+        document.liveReferences = compiler.references
+        live.start(root: root, main: main, choice: choice, aux: compiler.buildDirectory,
+                   buffers: comparison.buffers(over: dirtyTexts),
+                   pages: CGPDFDocument(pdf as CFURL)?.numberOfPages ?? 0)
+    }
+
+    func stopLivePreview() {
+        previewRetry?.cancel()
+        previewRetry = nil
+        live.stop()
+    }
 }

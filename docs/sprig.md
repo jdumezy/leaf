@@ -19,6 +19,23 @@ Leaf's client is `Sources/Leaf/Build/Sprig.swift`. The app bundle has the host i
 `Contents/Helpers/sprig` and the scripts in `Contents/Resources/` (`sprig.lua` and the `sprig/`
 folder next to it).
 
+## Switching documents in Leaf
+
+The default document opens first and keeps the project's original latexmk directory.
+The `mainFile` setting still stores its relative path.
+Other documents have separate build directories keyed by path, so cleaning one leaves the others intact.
+Choose a document beside Run, or select its editor tab.
+For a chapter, Leaf follows a `% !TEX root = ../paper.tex` directive in the first 20 lines, then the include graph, preferring the most recently active parent.
+Pin keeps the preview on the chosen document while you edit other files.
+
+Leaf stops the previous helper on a switch and restores the selected document's last complete PDF while the new preview starts.
+It waits 400 ms for tab changes to settle and for the previous helper to exit.
+Project settings show the final build engine and where the choice came from.
+Sprig runs LuaLaTeX with pdfTeX compatibility when the final build uses pdfLaTeX.
+
+A successful build reloads a running preview only when the contents of reference files such as `.aux`, `.toc` or `.bbl` change.
+Each runner gets a unique epoch within the helper, so the shared message queue can discard delayed pages and exit events from a previous runner.
+
 ## Using Sprig on its own
 
 **Needs** macOS (the host uses `fork`, APFS `clonefile`, `F_GETPATH` and Mach memory counters) and

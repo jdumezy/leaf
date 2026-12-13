@@ -15,8 +15,18 @@ final class ProjectRegistry {
         let key = Self.key(root)
         if let m = models[key] { return m }
         let m = ProjectModel(root: URL(fileURLWithPath: key, isDirectory: true))
+        m.previewAllowed = false
         models[key] = m
         return m
+    }
+
+    func bringForward(_ model: ProjectModel) {
+        for other in models.values where other !== model {
+            other.previewAllowed = false
+            other.stopLivePreview()
+        }
+        model.previewAllowed = true
+        model.startLivePreview()
     }
 
     /// The window already showing this project, if any.
@@ -41,10 +51,7 @@ final class ProjectRegistry {
         guard let window, windows[key] === window else { return }
         windows[key] = nil
         models[key]?.saveAll()
-        models[key]?.compiler.stop()
-        models[key]?.idleCompileWork?.cancel()
-        models[key]?.stopLivePreview()
-        models[key]?.comparison.close()
+        models[key]?.closeProject()
         models[key] = nil
     }
 
@@ -71,9 +78,10 @@ struct ProjectWindow: View {
                     // Only the project in front keeps a live engine (memory): start it when the
                     // window comes forward; another project's engine stops then.
                     let model = ProjectRegistry.shared.model(for: root)
+                    if found.isKeyWindow { ProjectRegistry.shared.bringForward(model) }
                     keyObserver = NotificationCenter.default.addObserver(
                         forName: NSWindow.didBecomeKeyNotification, object: found, queue: .main) { _ in
-                        model.startLivePreview()
+                        ProjectRegistry.shared.bringForward(model)
                         model.comparison.refresh()
                     }
                     // Closing the last project brings the project library back, like Xcode.
@@ -232,6 +240,26 @@ private struct ProjectToolbar: ToolbarContent {
 
         // Build: Run (Re-run from Scratch in its menu) and the status.
         ToolbarItemGroup(placement: .primaryAction) {
+            if model.index.documents.count > 1, let main = model.mainFile {
+                Menu {
+                    Picker("Document", selection: Binding(get: { main }, set: { model.activate($0, reason: "menu") })) {
+                        ForEach(model.index.documents, id: \.self) { file in
+                            Text(model.projectPath(file)).tag(file)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    Divider()
+                    Toggle("Pin", isOn: Binding(get: { model.pinned }, set: { _ in model.togglePin() }))
+                } label: {
+                    HStack(spacing: 4) {
+                        if model.pinned { Image(systemName: "pin.fill") }
+                        Text(model.projectPath(main)).lineLimit(1).truncationMode(.middle)
+                    }
+                    .font(.callout)
+                    .frame(maxWidth: 140)
+                }
+                .help("Active document. Pin to keep it while switching tabs.")
+            }
             if model.compiler.isRunning {
                 Button { model.compiler.stop() } label: { Label("Stop", systemImage: "stop.fill") }
                     .help("Stop compilation (⌘.)")
@@ -342,18 +370,25 @@ struct ProjectSettingsView: View {
 
     var body: some View {
         Form {
-            Picker("Engine", selection: $model.settings.engine) {
+            Picker("Preferred engine", selection: $model.settings.engine) {
                 ForEach(TeXEngine.allCases) { Text($0.title).tag($0) }
+            }
+            if let choice = model.document.engineChoice, let main = model.mainFile {
+                LabeledContent("Build for \(main.lastPathComponent)", value: choice.description)
+                Text(choice.liveMode == .pdflatex
+                     ? "Live preview uses LuaLaTeX with pdfTeX compatibility."
+                     : "Live preview uses LuaLaTeX.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Picker("Language", selection: $model.settings.language) {
                 ForEach(DocumentLanguage.allCases) { Text($0.title).tag($0) }
             }
-            Picker("Main file", selection: Binding(
-                get: { model.mainFile },
+            Picker("Default document", selection: Binding(
+                get: { model.defaultDocument },
                 set: { if let url = $0 { model.setMainFile(url) } }
             )) {
-                ForEach(model.tree.allFiles.filter { $0.url.pathExtension == "tex" }, id: \.url) { node in
-                    Text(node.url.path.replacingOccurrences(of: model.root.path + "/", with: "")).tag(Optional(node.url))
+                ForEach(model.index.documents, id: \.self) { file in
+                    Text(model.projectPath(file)).tag(Optional(file))
                 }
             }
             Toggle("Live preview (recompile while typing)", isOn: $model.settings.liveCompile)

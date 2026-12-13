@@ -3,6 +3,22 @@ import QuartzCore
 
 // Layout, zoom and coordinates.
 extension VellumView {
+    /// Retain the top of the visible page across view lifetimes and pane resizes.
+    public struct Position {
+        fileprivate let anchor: ScrollAnchor
+        fileprivate let zoom: CGFloat?
+    }
+
+    public var position: Position? {
+        guard let anchor = ScrollAnchor.capture(layout: columns, zoom: zoom, origin: visibleArea.origin, viewPoint: .zero) else { return nil }
+        return Position(anchor: anchor, zoom: fitsWidth ? nil : zoom)
+    }
+
+    public func restore(_ position: Position) {
+        if let zoom = position.zoom { setZoom(zoom) } else { fitToWidth() }
+        scroll(to: position.anchor.origin(in: columns, zoom: zoom, visibleSize: visibleSize))
+    }
+
     func relayout() {
         columns = ColumnLayout(sizes: pages.map(\.geometry.size), zoom: zoom, width: visibleSize.width, backing: backing)
         CATransaction.begin()

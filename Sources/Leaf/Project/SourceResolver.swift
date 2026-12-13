@@ -67,7 +67,7 @@ final class SourceResolver {
         }
     }
 
-    private static func code(_ source: String) -> Substring {
+    static func code(_ source: String) -> Substring {
         var escaped = false
         for i in source.indices {
             if source[i] == "%", !escaped { return source[..<i] }
@@ -114,10 +114,8 @@ final class SourceResolver {
         inputs[file] = input
         for (line, s) in input.lines.enumerated() where s.contains("\\") {
             let code = Self.code(s)
-            for m in code.matches(of: /\\(?:input|include|subfile)\s*\{([^}]+)\}/) {
-                let name = m.1.trimmingCharacters(in: .whitespaces)
-                for base in [main.deletingLastPathComponent(), file.deletingLastPathComponent()] {
-                    let child = ProjectModel.texURL(name, relativeTo: base)
+            for (name, _) in MainFile.includes(in: code) {
+                for child in MainFile.paths(name, main: main, file: file) {
                     load(child, buffers: buffers)
                     if inputs[child] != nil {
                         children[file, default: [:]][line] = child

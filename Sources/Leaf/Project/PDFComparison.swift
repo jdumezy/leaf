@@ -38,7 +38,9 @@ final class PDFComparison {
     @ObservationIgnored private var commitObserver: NSObjectProtocol?
     @ObservationIgnored private var debounce: DispatchWorkItem?
     @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var resuming = false
     @ObservationIgnored private var main: URL?
+    @ObservationIgnored private var originals: [URL: String] = [:]
     @ObservationIgnored private var diffs: [URL: SourceDiff] = [:]
     @ObservationIgnored private var marked: [URL: SourceDiff.Marked] = [:]
     @ObservationIgnored private var coarse: [URL: Set<Int>] = [:]
@@ -51,6 +53,7 @@ final class PDFComparison {
 
     func open(_ model: ProjectModel) {
         self.model = model
+        resuming = active
         commitObserver = NotificationCenter.default.addObserver(forName: GitService.didCommit, object: nil, queue: .main) {
             [weak self] notification in
             guard let self, let service = notification.object as? GitService else { return }
@@ -63,6 +66,7 @@ final class PDFComparison {
         revision += 1
         debounce?.cancel()
         watches = []
+        snapshot = nil
         cancelBuild()
         if let commitObserver { NotificationCenter.default.removeObserver(commitObserver) }
         model = nil
@@ -95,7 +99,7 @@ final class PDFComparison {
         if let pdf = model.compiler.pdfURL { model.show(pdf) } else { model.displayedPDF = nil }
         displayedBuild = nil
         model.startLivePreview()
-        if !model.live.isRunning { model.compiler.run(clean: false) }
+        if !model.live.isRunning, model.previewRetry == nil { model.compiler.run(clean: false) }
     }
 
     func select(previous: Bool) {
@@ -166,7 +170,17 @@ final class PDFComparison {
                 do {
                     let (commit, sources) = try result.get()
                     guard let main else { throw ComparisonError("No main file selected") }
-                    guard retry || commit != self.commit || main != self.main else { return }
+                    let files = model.index.files(for: main).intersection(model.index.texFiles)
+                    let texts = Dictionary(uniqueKeysWithValues: files.compactMap { file in
+                        model.text(of: file).map { (file, $0) }
+                    })
+                    let resume = self.resuming
+                    self.resuming = false
+                    guard retry || commit != self.commit || main != self.main || texts != self.originals else {
+                        if resume { self.restart() }
+                        return
+                    }
+                    self.originals = texts
                     self.cancelBuild()
                     self.main = main
                     self.commit = commit
@@ -174,8 +188,7 @@ final class PDFComparison {
                     self.diffs = [:]
                     self.marked = [:]
                     self.current = nil
-                    for file in model.texFiles {
-                        guard let text = model.text(of: file) else { continue }
+                    for (file, text) in texts {
                         let diff = SourceDiff(head: sources[file] ?? "", main: file == main, id: stableHash(file.path))
                         self.diffs[file] = diff
                         self.marked[file] = diff.mark(text)
@@ -195,7 +208,6 @@ final class PDFComparison {
     // define macros, including ones whose bodies look exactly like prose.
     private func index() {
         guard let main else { return }
-        let base = main.deletingLastPathComponent()
         var seen = Set<URL>()
         var ordered: [(file: URL, change: SourceDiff.Change)] = []
         excluded = []
@@ -211,7 +223,9 @@ final class PDFComparison {
                 while let change = remaining.first, change.line <= input.line {
                     ordered.append((file, remaining.removeFirst()))
                 }
-                visit(ProjectModel.texURL(input.name, relativeTo: base), preamble: preamble || input.preamble)
+                if let child = MainFile.paths(input.name, main: main, file: file).first(where: { marked[$0] != nil }) {
+                    visit(child, preamble: preamble || input.preamble)
+                }
             }
             ordered.append(contentsOf: remaining.map { (file, $0) })
         }
@@ -240,12 +254,13 @@ final class PDFComparison {
     func edit(_ buffer: TextBuffer, range: NSRange, text: String) {
         guard let model else { return }
         let file = buffer.url.standardizedFileURL
+        if active, file.pathExtension.lowercased() == "tex", diffs[file] == nil { return }
+        if active, diffs[file] != nil { originals[file] = buffer.text }
         guard active, file.pathExtension.lowercased() == "tex", !excluded.contains(file) else {
             model.live.edit(file: file, range: range, text: text)
             if active && !model.live.isRunning { fallback(after: 0.65) }
             return
         }
-        if diffs[file] == nil { diffs[file] = SourceDiff(head: "", main: file == main, id: stableHash(file.path)) }
         coarse[file] = nil
         update(file, text: buffer.text)
     }
@@ -268,6 +283,12 @@ final class PDFComparison {
 
     func restart() {
         guard active, let model else { return }
+        // Compare may have been enabled while the tab switch was pending.
+        // Its Git result can arrive before the first build or preview starts.
+        if model.documentSwitch.pending {
+            resuming = true
+            return
+        }
         cancelBuild()
         status = ""
         failed = false
@@ -305,7 +326,7 @@ final class PDFComparison {
     }
 
     func fallback(after delay: TimeInterval = 0) {
-        guard active, let model, !model.live.isRunning else { return }
+        guard active, let model, !model.documentSwitch.pending, model.previewRetry == nil, !model.live.isRunning else { return }
         cancelBuild()
         let work = DispatchWorkItem { [weak self] in self?.build() }
         buildWork = work

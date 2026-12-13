@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 enum Toolchain {
@@ -44,6 +45,8 @@ final class Compiler {
     private(set) var pdfURL: URL?
     /// Bumped each time a new PDF is produced (the viewer reloads on change).
     private(set) var pdfGeneration = 0
+    private var pdfDate: Date?
+    private(set) var producedPDF = false
     private(set) var lastCommand = ""
     private(set) var lastExitCode: Int32 = 0
     private(set) var lastDuration: TimeInterval = 0
@@ -62,54 +65,80 @@ final class Compiler {
     var errorCount: Int { diagnostics.filter { $0.severity == .error }.count }
     var warningCount: Int { diagnostics.filter { $0.severity == .warning }.count }
 
-    init(root: URL) {
+    let buildDirectory: URL
+
+    init(root: URL, secondary: URL? = nil) {
         self.root = root
-    }
-
-    var buildDirectory: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        return caches.appendingPathComponent("Leaf/builds/\(root.lastPathComponent)-\(stableHash(root.path))",
-                                             isDirectory: true)
+        let project = "\(root.lastPathComponent)-\(stableHash(root.path))"
+        // Siblings, so cleaning the default build cannot erase another document.
+        let suffix = secondary.map { "-" + stableHash($0.standardizedFileURL.path) } ?? ""
+        buildDirectory = caches.appendingPathComponent("Leaf/builds/\(project)\(suffix)", isDirectory: true)
     }
 
-    /// latexmk arguments for the current main file.
-    /// The engine flag to pass, honouring a project latexmkrc next to the main file:
-    /// an rc that sets $pdf_mode decides alone; one that only customises a command implies that engine.
-    func engineFlags(for main: URL) -> [String] {
+    struct EngineChoice: Equatable {
+        let flags: [String]
+        let title: String
+        let source: String
+        let liveMode: TeXEngine
+        var description: String { "\(title) from \(source)" }
+
+        init(_ flag: String?, source: String, explicit: Bool = true) {
+            self.source = source
+            flags = explicit ? [flag].compactMap { $0 } : []
+            liveMode = flag == "-pdf" ? .pdflatex : .lualatex
+            switch flag {
+            case "-pdf": title = "pdfLaTeX"
+            case "-lualatex": title = "LuaLaTeX"
+            case "-xelatex": title = "XeLaTeX"
+            default: title = "latexmk (custom mode)"
+            }
+        }
+    }
+
+    /// Keep latexmk's flags and the explanation in Settings in sync. An rc with
+    /// its own pdf_mode must receive no overriding command-line engine flag.
+    func choice(for main: URL) -> EngineChoice {
         let dir = main.deletingLastPathComponent()
         for name in ["latexmkrc", ".latexmkrc"] {
             guard let rc = try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8) else { continue }
-            let code = rc.split(whereSeparator: \.isNewline).map { $0.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "" }.joined(separator: "\n")
-            if code.contains("$pdf_mode") { return [] }
-            if code.contains("$lualatex") { return ["-lualatex"] }
-            if code.contains("$xelatex") { return ["-xelatex"] }
-            if code.contains("$pdflatex") { return ["-pdf"] }
+            let code = rc.split(whereSeparator: \.isNewline).map {
+                $0.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            }.joined(separator: "\n")
+            if code.contains("$pdf_mode") {
+                let mode = code.matches(of: /\$pdf_mode\s*=\s*(\d+)/).last.map { String($0.1) }
+                let flags = ["1": "-pdf", "4": "-lualatex", "5": "-xelatex"]
+                return EngineChoice(mode.flatMap { flags[$0] }, source: name, explicit: false)
+            }
+            if code.contains("$lualatex") { return EngineChoice("-lualatex", source: name) }
+            if code.contains("$xelatex") { return EngineChoice("-xelatex", source: name) }
+            if code.contains("$pdflatex") { return EngineChoice("-pdf", source: name) }
         }
-        if let magic = Self.magicProgram(in: main) { return magic }
-        return [engine.latexmkFlag]
+        if let magic = Self.magicProgram(in: main) {
+            return EngineChoice(magic.first, source: "% !TEX program")
+        }
+        return EngineChoice(engine.latexmkFlag, source: "project settings")
     }
 
-    /// The engine the project's PDF really comes from: its latexmkrc, then `% !TEX program`,
-    /// then the project setting. The live preview always runs LuaLaTeX, but for a pdfLaTeX
-    /// project it loads pdfTeX compatibility (\pdfminorversion and friends) first.
-    func effectiveEngine(for main: URL) -> TeXEngine {
-        let flags = engineFlags(for: main)
-        if flags.contains("-pdf") { return .pdflatex }
-        if flags.contains("-lualatex") || flags.contains("-xelatex") { return .lualatex }
-        if flags.isEmpty {   // the rc sets $pdf_mode: 1 = pdfLaTeX, 4 = LuaLaTeX, 5 = XeLaTeX
-            let dir = main.deletingLastPathComponent()
-            for name in ["latexmkrc", ".latexmkrc"] {
-                guard let rc = try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8) else { continue }
-                for line in rc.split(whereSeparator: \.isNewline) {
-                    let code = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-                    if let m = code.firstMatch(of: /\$pdf_mode\s*=\s*(\d)/) {
-                        return m.1 == "1" ? .pdflatex : .lualatex
-                    }
-                }
+    func engineFlags(for main: URL) -> [String] { choice(for: main).flags }
+
+    /// Hash only files read back by TeX. latexmk rewrites logs and sometimes
+    /// identical auxiliary files even on a build that changes no references.
+    struct References: Equatable {
+        private var digests = [String: SHA256.Digest]()
+
+        init(in directory: URL) {
+            let extensions: Set<String> = ["aux", "bbl", "toc", "lof", "lot", "out", "nav", "snm", "ind", "gls", "acr", "lol"]
+            guard let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
+            for case let file as URL in files where extensions.contains(file.pathExtension) {
+                guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                      let data = try? Data(contentsOf: file) else { continue }
+                digests[file.path] = SHA256.hash(data: data)
             }
         }
-        return engine
     }
+
+    private(set) var references: References?
 
     /// `% !TEX program = xelatex` (or `TS-program`) in the first lines of the main file.
     static func magicProgram(in main: URL) -> [String]? {
@@ -173,7 +202,7 @@ final class Compiler {
 
     private func start(args: [String], main: URL) {
         let latexmk = Toolchain.which("latexmk")?.path ?? "/Library/TeX/texbin/latexmk"
-        let started = "build started: \(LeafLog.name(main))\(args.contains("-g") ? " (clean)" : "")"
+        let started = "build started: \(LeafLog.name(main)) with \(choice(for: main).description)\(args.contains("-g") ? " (clean)" : "")"
         if currentIsAutomatic { LeafLog.note(started) } else { LeafLog.event(started) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: latexmk)
@@ -196,6 +225,7 @@ final class Compiler {
             let data = handle.availableData
             if !data.isEmpty { outputBox.append(data) }
         }
+        let directory = buildDirectory
         p.terminationHandler = { [weak self] proc in
             pipe.fileHandleForReading.readabilityHandler = nil
             let rest = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -203,8 +233,9 @@ final class Compiler {
             let output = outputBox.string
             let status = proc.terminationStatus
             let reason = proc.terminationReason
+            let references = References(in: directory)
             DispatchQueue.main.async {
-                self?.finish(status: status, reason: reason, output: output, main: main)
+                self?.finish(references: references, status: status, reason: reason, output: output, main: main)
             }
         }
         do {
@@ -218,7 +249,7 @@ final class Compiler {
         }
     }
 
-    private func finish(status: Int32, reason: Process.TerminationReason, output: String, main: URL) {
+    private func finish(references: References, status: Int32, reason: Process.TerminationReason, output: String, main: URL) {
         process = nil
         lastDuration = Date().timeIntervalSince(startedAt)
         lastExitCode = status
@@ -247,12 +278,17 @@ final class Compiler {
             diagnostics.insert(Diagnostic(severity: .error, file: nil, line: nil,
                                           message: "latexmk exited with status \(status)", context: tail), at: 0)
         }
+        if status == 0 { self.references = references }
         diagnosticsAreAutomatic = currentIsAutomatic
         let pdf = buildDirectory.appendingPathComponent(job + ".pdf")
         let keepPrevious = currentIsAutomatic && errorCount > 0 && pdfURL != nil
+        producedPDF = false
         if !keepPrevious, FileManager.default.fileExists(atPath: pdf.path) {
+            let modified = try? pdf.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            producedPDF = pdfURL != pdf || modified == nil || modified != pdfDate
             pdfURL = pdf
-            pdfGeneration += 1
+            pdfDate = modified
+            if producedPDF { pdfGeneration += 1 }
         }
         state = (status == 0 && errorCount == 0) ? .succeeded : .failed
         let summary = String(format: "build finished in %.1f s: exit %d, %d errors, %d warnings",

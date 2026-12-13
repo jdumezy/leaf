@@ -103,15 +103,16 @@ struct PDFPane: View {
             if let shown = model.displayedPDF {
                 let dark = model.pdfDarkPages ?? (colorScheme == .dark)
                 let reading = model.pdfReadingMode
-                VellumPane(url: shown.url, generation: shown.generation, livePage: model.live.pageUpdate,
+                let document = model.document
+                VellumPane(document: document, url: shown.url, generation: shown.generation, livePage: model.live.pageUpdate,
                            comparison: model.comparison, dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
                            fitRequest: model.pdfFitRequest, zoomRequest: model.pdfZoomRequest, onCommandClick: { model.syncFromPDF($0) },
                            onSelect: { anchor in
-                    if model.pdfSelection != anchor { model.pdfSelection = anchor }
+                    if model.document === document, model.pdfSelection != anchor { model.pdfSelection = anchor }
                 }, onSelectionRect: { rect in
                     if selectionRect != rect { selectionRect = rect }
                 }, onVisiblePages: { range in
-                    model.live.setVisible(range.map { Array($0) })
+                    document.live.setVisible(range.map { Array($0) })
                 }, findQuery: model.pdfFindShown ? model.pdfFindQuery : nil, findStep: model.pdfFindStep,
                    pdfOnly: model.layout == .pdf, onFindStatus: { current, total in
                     model.pdfFindStatus = (current, total)
@@ -132,6 +133,7 @@ struct PDFPane: View {
                         model.pdfFindFocus += 1
                     }
                 })
+                .id(ObjectIdentifier(document))
                 .overlay(alignment: .topTrailing) {
                     if model.pdfFindShown {
                         PDFFindBar(model: model)
@@ -147,7 +149,7 @@ struct PDFPane: View {
                             .padding(.vertical, 6)
                             .glassEffect()
                             .help(model.live.canRetry
-                                  ? "The live preview stopped: \(reason). Leaf compiles when you pause typing or press ⌘S, and turns the live preview back on after the next build without errors."
+                                  ? "The live preview stopped: \(reason). Leaf compiles when you pause typing or press ⌘S, and turns the live preview back on when a successful build produces a new PDF."
                                   : "The live preview can’t be used for this document: \(reason). Leaf compiles when you pause typing or press ⌘S.")
                             .padding(14)
                     }
@@ -181,6 +183,7 @@ struct PDFPane: View {
 
 /// The PDF pages, drawn by Vellum (no PDFKit).
 private struct VellumPane: NSViewRepresentable {
+    let document: ProjectDocument
     let url: URL
     let generation: Int
     var livePage: Sprig.PageUpdate?
@@ -235,7 +238,13 @@ private struct VellumPane: NSViewRepresentable {
         if c.generation != generation || c.url != url {
             c.generation = generation
             c.url = url
-            view.load(url: url, keepPosition: true) { [weak view] in refind(view, c) }
+            view.load(url: url, keepPosition: true) { [weak view] in
+                if let position = c.position {
+                    view?.restore(position)
+                    c.position = nil
+                }
+                refind(view, c)
+            }
         }
         if let livePage, c.liveSerial != livePage.serial {
             c.liveSerial = livePage.serial
@@ -296,9 +305,23 @@ private struct VellumPane: NSViewRepresentable {
         onFindStatus(current, results.count)
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator {
+        let c = Coordinator()
+        c.document = document
+        c.position = document.position
+        c.zoomRequest = zoomRequest.id
+        c.fitRequest = fitRequest
+        c.findStep = findStep.id
+        return c
+    }
+
+    static func dismantleNSView(_ view: VellumView, coordinator: Coordinator) {
+        if let position = view.position { coordinator.document?.position = position }
+    }
 
     final class Coordinator {
+        weak var document: ProjectDocument?
+        var position: VellumView.Position?
         var generation = -1
         var url: URL?
         var syncID: UUID?
