@@ -26,6 +26,29 @@ enum Toolchain {
     }
 }
 
+/// A run can outlive its window. Pair events even if the owning document
+/// disappears before the process delivers its termination callback.
+final class BuildLog {
+    enum Outcome: String { case finished, failed, cancelled, superseded }
+    private let tag: String
+    private let start = Date()
+    private var write: ((String) -> Void)?
+
+    init(main: URL, path: String, write: @escaping (String) -> Void = { LeafLog.event($0) }) {
+        tag = "\(LeafLog.name(main)) id=\(UUID().uuidString.prefix(8))"
+        self.write = write
+        write("build started: \(tag) \(path)")
+    }
+
+    func end(_ outcome: Outcome, _ detail: String = "") {
+        let duration = String(format: "%.1f", Date().timeIntervalSince(start))
+        write?("build \(outcome.rawValue): \(tag) in \(duration) s\(detail)")
+        write = nil
+    }
+
+    deinit { end(.cancelled) }
+}
+
 /// Runs latexmk for a project and parses its log.
 @Observable
 final class Compiler {
@@ -53,6 +76,8 @@ final class Compiler {
     private(set) var lastDuration: TimeInterval = 0
 
     private var process: Process?
+    @ObservationIgnored private var buildLog: BuildLog?
+    private var cancelled = false
     private(set) var startedAt = Date()
     /// Called on the main thread after every build that ran to the end.
     var onFinish: (() -> Void)?
@@ -203,8 +228,8 @@ final class Compiler {
 
     private func start(args: [String], main: URL) {
         let latexmk = Toolchain.which("latexmk")?.path ?? "/Library/TeX/texbin/latexmk"
-        let started = "build started: \(LeafLog.name(main)) with \(choice(for: main).description)\(args.contains("-g") ? " (clean)" : "")"
-        if currentIsAutomatic { LeafLog.note(started) } else { LeafLog.event(started) }
+        cancelled = false
+        buildLog = BuildLog(main: main, path: "latexmk \(choice(for: main).description) automatic=\(currentIsAutomatic) clean=\(args.contains("-g"))")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: latexmk)
         p.arguments = args
@@ -244,6 +269,8 @@ final class Compiler {
             setpgid(p.processIdentifier, p.processIdentifier)
             process = p
         } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            buildLog?.end(.failed, " launch")
             state = .failed
             diagnostics = [Diagnostic(severity: .error, file: nil, line: nil,
                                       message: "Could not start latexmk: \(error.localizedDescription)")]
@@ -256,13 +283,15 @@ final class Compiler {
         lastExitCode = status
         toolOutput = output
         if rerunRequested {
+            buildLog?.end(.superseded)
             rerunRequested = false
             let clean = rerunClean
             rerunClean = false
             run(clean: clean, automatic: currentIsAutomatic && !clean)
             return
         }
-        if reason == .uncaughtSignal {
+        if cancelled || reason == .uncaughtSignal {
+            buildLog?.end(.cancelled)
             state = .stopped
             return
         }
@@ -295,15 +324,19 @@ final class Compiler {
             }
         }
         state = (status == 0 && errorCount == 0) ? .succeeded : .failed
-        let summary = String(format: "build finished in %.1f s: exit %d, %d errors, %d warnings",
-                             lastDuration, status, errorCount, warningCount)
-        if currentIsAutomatic && status == 0 { LeafLog.note(summary) } else { LeafLog.event(summary) }
+        buildLog?.end(state == .succeeded ? .finished : .failed,
+                      " exit=\(status) errors=\(errorCount) warnings=\(warningCount) pdf=\(pdfGeneration)")
         onFinish?()
     }
 
     func stop(markStopped: Bool = true) {
         guard let p = process else { return }
-        if markStopped { rerunRequested = false; rerunClean = false }
+        if markStopped {
+            rerunRequested = false
+            rerunClean = false
+            cancelled = true
+        }
+        guard p.isRunning else { return }
         kill(-p.processIdentifier, SIGTERM)
         p.terminate()
     }

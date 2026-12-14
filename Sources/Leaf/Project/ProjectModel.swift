@@ -93,14 +93,24 @@ final class ProjectModel {
     var vimSearchStatus = ""
     var caretDiagnostic: String?
     /// While the citation list is open the text is mid-edit: live recompiles wait.
-    var isCompletingCitation = false
+    var isCompletingCitation = false {
+        didSet {
+            if oldValue && !isCompletingCitation && saveWork == nil { buildSavedEdits() }
+        }
+    }
     /// A file whose unsaved edits clash with changes made on disk: the window asks what to keep.
     var conflictFile: URL?
 
     func resolveConflict(keepMine: Bool) {
         guard let url = conflictFile else { return }
         conflictFile = nil
-        buffers[url.standardizedFileURL]?.resolveConflict(keepMine: keepMine)
+        guard let buffer = buffers[url.standardizedFileURL] else { return }
+        buffer.resolveConflict(keepMine: keepMine)
+        if keepMine && !buffer.isDirty && !buffer.isMarkdown {
+            // The conflict may have outlasted the original autosave.
+            requestBuild(for: buffer.url)
+            if saveWork == nil { buildSavedEdits() }
+        }
     }
     @ObservationIgnored var cryptobibChecking = false
 
@@ -165,7 +175,7 @@ final class ProjectModel {
     let bib = BibIndex()
 
     private var watcher: FileWatcher?
-    @ObservationIgnored private var saveWork: DispatchWorkItem?
+    @ObservationIgnored private(set) var saveWork: DispatchWorkItem?
     @ObservationIgnored private var saveRevision = 0
     private var analysisWork: DispatchWorkItem?
     @ObservationIgnored private var analysisRevision = 0
@@ -322,8 +332,14 @@ final class ProjectModel {
         // edit. A new helper opens that snapshot without replaying the delta.
         onSourceEdit?()
         noteTyping(buffer)
-        saveWork?.cancel()
-        saveRevision += 1
+        let file = buffer.url.standardizedFileURL
+        requestBuild(for: file)
+        let route = previewRoute
+        LeafLog.event("edit \(LeafLog.name(file)) document=\(mainFile.map(LeafLog.name) ?? "none") " +
+                      "path=\(route.path) reason=\(route.reason) compare=\(comparison.active)")
+        idleCompileWork?.cancel()
+        idleCompileWork = nil
+        cancelAutosave()
         let revision = saveRevision
         let work = DispatchWorkItem { [weak self] in self?.autosaveSources(revision: revision) }
         saveWork = work
@@ -331,40 +347,76 @@ final class ProjectModel {
         scheduleAnalysis()
     }
 
-    /// A pause can span edits in several tabs. Build once their saves are complete.
+    private func requestBuild(for file: URL) {
+        document.needsBuild = settings.liveCompile
+        for (main, other) in inactive where index.files(for: main).contains(file) {
+            other.needsBuild = settings.liveCompile
+        }
+    }
+
+    func cancelAutosave() {
+        saveWork?.cancel()
+        saveWork = nil
+        saveRevision += 1
+    }
+
+    var previewRoute: (path: String, reason: String) {
+        guard settings.liveCompile else { return ("manual", "disabled") }
+        guard mainFile != nil else { return ("pending", "no-main") }
+        let build = comparison.active ? "comparison" : "latexmk"
+        guard previewAllowed else { return (build, "other-window") }
+        if documentSwitch.pending { return (build, "switch") }
+        if live.isRunning { return ("live", live.state == .live ? "running" : "starting") }
+        if live.memoryPaused { return (build, "memory") }
+        if case .fallback = live.state { return (build, "fallback") }
+        return (build, previewRetry == nil ? "awaiting-pdf" : "handover")
+    }
+
+    /// A pause can span edits in several tabs. A reload, tab close, or save
+    /// before the deadline can leave no dirty buffers but still needs a PDF.
     private func autosaveSources(revision: Int) {
         let dirty = buffers.values.filter { !$0.isMarkdown && $0.isDirty && !$0.hasConflict }
         var remaining = dirty.count
-        var wroteAny = false
+        func complete() {
+            guard saveRevision == revision else { return }
+            saveWork = nil
+            buildSavedEdits()
+        }
+        if dirty.isEmpty { complete() }
         for buffer in dirty {
-            buffer.autosave { [weak self] written in
-                guard let self else { return }
-                if written {
-                    wroteAny = true
-                    if buffer.url.pathExtension.lowercased() == "tex" {
-                        let text = buffer.text
-                        if text.contains("\\bibliography") || text.contains("\\addbibresource") { self.reindexBibliographies() }
-                    }
+            buffer.autosave { written in
+                if written && buffer.url.pathExtension.lowercased() == "tex" {
+                    let text = buffer.text
+                    if text.contains("\\bibliography") || text.contains("\\addbibresource") { self.reindexBibliographies() }
                 }
                 remaining -= 1
-                guard remaining == 0, wroteAny, self.saveRevision == revision,
-                      self.settings.liveCompile, !self.comparison.active, !self.isCompletingCitation else { return }
-                if self.live.state == .live {
-                    self.scheduleIdleCompile()
-                } else {
-                    self.compiler.run(clean: false, automatic: true)
-                }
+                if remaining == 0 { complete() }
+            }
+        }
+    }
+
+    /// Decide again at idle. Ownership may have moved, including while a
+    /// helper was starting or an asynchronous save was in flight.
+    private func buildSavedEdits() {
+        guard settings.liveCompile, !isCompletingCitation else { return }
+        for target in [document] + inactive.values where target.needsBuild {
+            guard target.compiler.mainFile != nil else { continue }
+            target.needsBuild = false
+            if target.comparison.active {
+                if !target.live.isRunning { target.comparison.fallback() }
+            } else if target === document && live.state == .live {
+                scheduleIdleCompile()
+            } else {
+                target.compiler.run(clean: false, automatic: true)
             }
         }
     }
 
     func saveAll() {
-        saveWork?.cancel()
-        saveRevision += 1
         buffers.values.forEach { $0.save() }
     }
 
-    func saveAndCompile() {
+    func saveAndCompile(clean: Bool = false) {
         if let buffer = currentBuffer, buffer.isMarkdown {
             buffer.save()
             return
@@ -373,7 +425,10 @@ final class ProjectModel {
         holdWork?.cancel()
         holdRevision += 1
         saveAll()
-        compiler.run(clean: false)
+        idleCompileWork?.cancel()
+        idleCompileWork = nil
+        document.needsBuild = false
+        compiler.run(clean: clean)
     }
 
     // MARK: Outline, macros, lint
@@ -458,6 +513,11 @@ final class ProjectModel {
         }
         if settings.liveCompile != old.liveCompile {
             idleCompileWork?.cancel()
+            idleCompileWork = nil
+            if !settings.liveCompile {
+                document.needsBuild = false
+                for other in inactive.values { other.needsBuild = false }
+            }
             if comparison.active { comparison.restart() }
             else if !settings.liveCompile { live.stop() }
             else { startLivePreview() }

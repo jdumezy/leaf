@@ -53,10 +53,10 @@ struct LeafCommands: Commands {
         }
         CommandMenu("Build") {
             Group {
-            Button("Run") { project?.saveAll(); project?.compiler.run(clean: false) }
+            Button("Run") { project?.saveAndCompile(clean: false) }
                 .disabled(project?.isMarkdown == true)
                 .keyboardShortcut("r")
-            Button("Re-run from Scratch") { project?.saveAll(); project?.compiler.run(clean: true) }
+            Button("Re-run from Scratch") { project?.saveAndCompile(clean: true) }
                 .disabled(project?.isMarkdown == true)
                 .keyboardShortcut("r", modifiers: [.command, .shift])
             Button("Stop") { project?.compiler.stop() }

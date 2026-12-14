@@ -6,6 +6,7 @@ import Vellum
 final class PDFComparison {
     let root: URL
     private weak var model: ProjectModel?
+    private weak var document: ProjectDocument?
     private(set) var enabled = false
     private(set) var previous = false
     private(set) var commit: String?
@@ -48,11 +49,16 @@ final class PDFComparison {
     @ObservationIgnored private var buildWork: DispatchWorkItem?
     @ObservationIgnored private var building: ComparisonBuild?
     @ObservationIgnored private(set) var displayedBuild: ComparisonBuild?
+    @ObservationIgnored var typeset: @Sendable (ComparisonBuild, URL, URL, TeXEngine, [URL: String]) throws -> URL = {
+        job, root, main, engine, buffers in
+        try job.build(root: root, main: main, engine: engine, buffers: buffers)
+    }
 
     init(root: URL) { self.root = root }
 
     func open(_ model: ProjectModel) {
         self.model = model
+        document = model.document
         resuming = active
         commitObserver = NotificationCenter.default.addObserver(forName: GitService.didCommit, object: nil, queue: .main) {
             [weak self] notification in
@@ -62,14 +68,20 @@ final class PDFComparison {
         }
     }
 
-    func close() {
+    func suspendWatching() {
         revision += 1
         debounce?.cancel()
         watches = []
         snapshot = nil
-        cancelBuild()
         if let commitObserver { NotificationCenter.default.removeObserver(commitObserver) }
+        commitObserver = nil
+    }
+
+    func close() {
+        suspendWatching()
+        cancelBuild()
         model = nil
+        document = nil
     }
 
     func toggle() {
@@ -259,13 +271,11 @@ final class PDFComparison {
     /// The editor reports real-buffer coordinates. Sprig has only ever seen the
     /// previous marked text and must receive a replacement relative to that text.
     func edit(_ buffer: TextBuffer, range: NSRange, text: String) {
-        guard let model else { return }
+        guard let document else { return }
         let file = buffer.url.standardizedFileURL
-        if active, file.pathExtension.lowercased() == "tex", diffs[file] == nil { return }
         if active, diffs[file] != nil { originals[file] = buffer.text }
-        guard active, file.pathExtension.lowercased() == "tex", !excluded.contains(file) else {
-            model.live.edit(file: file, range: range, text: text)
-            if active && !model.live.isRunning { fallback(after: 0.65) }
+        guard active, diffs[file] != nil, !excluded.contains(file) else {
+            document.live.edit(file: file, range: range, text: text)
             return
         }
         coarse[file] = nil
@@ -273,7 +283,7 @@ final class PDFComparison {
     }
 
     private func update(_ file: URL, text: String) {
-        guard let model, let diff = diffs[file] else { return }
+        guard let document, let diff = diffs[file] else { return }
         let old = marked[file], oldExcluded = excluded
         let next = diff.mark(text, coarse: coarse[file] ?? [])
         marked[file] = next
@@ -282,14 +292,13 @@ final class PDFComparison {
             restart()
             return
         }
-        if let edit = SourceDiff.replacement(from: old.text, to: next.text) {
-            model.live.edit(file: file, range: edit.range, text: edit.text)
+        if document.live.isRunning, let edit = SourceDiff.replacement(from: old.text, to: next.text) {
+            document.live.edit(file: file, range: edit.range, text: edit.text)
         }
-        if !model.live.isRunning { fallback(after: 0.65) }
     }
 
     func restart() {
-        guard active, let model else { return }
+        guard active, let model, model.document === document else { return }
         // Compare may have been enabled while the tab switch was pending.
         // Its Git result can arrive before the first build or preview starts.
         if model.documentSwitch.pending {
@@ -303,18 +312,19 @@ final class PDFComparison {
         model.idleCompileWork = nil
         model.live.stop()
         model.startLivePreview()
-        if !model.live.isRunning { fallback() }
+        if model.previewRetry == nil && !model.live.isRunning { fallback() }
     }
 
     /// Retry the nearest marked region just once, without replaying old TeX.
     @discardableResult
     func typesetError(file: String, line: Int) -> Bool {
-        guard active, let main, let model, model.compiler.state == .succeeded, !file.isEmpty else { return false }
+        guard active, let main, let model, document?.compiler.state == .succeeded, !file.isEmpty else { return false }
         let url = URL(fileURLWithPath: file, relativeTo: main.deletingLastPathComponent()).standardizedFileURL
         guard let doc = marked[url], let text = model.text(of: url),
               let change = doc.changes.min(by: { abs($0.line + 1 - line) < abs($1.line + 1 - line) }),
               coarse[url, default: []].insert(change.line).inserted else { return false }
         update(url, text: text)
+        fallback(after: 0.65)
         return true
     }
 
@@ -333,7 +343,11 @@ final class PDFComparison {
     }
 
     func fallback(after delay: TimeInterval = 0) {
-        guard active, let model, !model.documentSwitch.pending, model.previewRetry == nil, !model.live.isRunning else { return }
+        guard active, let model, let document, !document.live.isRunning else { return }
+        if model.document === document && model.documentSwitch.pending {
+            resuming = true
+            return
+        }
         cancelBuild()
         let work = DispatchWorkItem { [weak self] in self?.build() }
         buildWork = work
@@ -341,23 +355,30 @@ final class PDFComparison {
     }
 
     private func build() {
-        guard let model, active, !model.live.isRunning, let main else { return }
+        guard let model, active, let document, !document.live.isRunning, let main else { return }
         let job = ComparisonBuild(), engine = model.settings.engine
         building = job
         failed = false
         status = "Compiling comparison…"
         let texts = buffers(over: model.dirtyTexts)
-        queue.async { [weak self, root] in
-            let result = Result { try job.build(root: root, main: main, engine: engine, buffers: texts) }
+        let log = BuildLog(main: main, path: "comparison")
+        queue.async { [weak self, root, typeset] in
+            let result = Result { try typeset(job, root, main, engine, texts) }
             DispatchQueue.main.async {
-                guard let self, self.building === job, let model = self.model, !model.live.isRunning else { return }
+                guard let self, self.building === job, let model = self.model,
+                      let document = self.document, !document.live.isRunning else {
+                    log.end(self?.active == true && self?.model != nil ? .superseded : .cancelled)
+                    return
+                }
                 self.building = nil
                 switch result {
                 case .success(let pdf):
+                    log.end(.finished)
                     self.status = ""
                     self.displayedBuild = job
-                    model.show(pdf, origin: .comparison(model.displayCounter + 1))
+                    model.show(pdf, origin: .comparison(model.displayCounter + 1), in: document)
                 case .failure(let error):
+                    log.end(.failed)
                     if let diagnostic = error as? ComparisonBuild.TeXError,
                        self.typesetError(file: diagnostic.file, line: diagnostic.line) { return }
                     self.failed = true

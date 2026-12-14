@@ -15,6 +15,7 @@ final class ProjectDocument {
     var engineChoice: Compiler.EngineChoice?
     @ObservationIgnored var position: VellumView.Position?
     @ObservationIgnored var liveReferences: Compiler.References?
+    @ObservationIgnored var needsBuild = false
 
     init(root: URL, main: URL?, defaultDocument: URL?, settings: ProjectSettings) {
         compiler = Compiler(root: root, secondary: main == defaultDocument ? nil : main)
@@ -64,10 +65,17 @@ extension ProjectModel {
             return true
         }
         compiler.onFinish = { [weak self, weak document] in
-            guard let self, self.document === document else { return }
-            self.buildFinished()
+            guard let self, let document else { return }
+            if self.document === document {
+                self.buildFinished()
+            } else if !document.comparison.active, let pdf = document.compiler.pdfURL {
+                self.show(pdf, in: document)
+            }
         }
-        live.onFallback = { [weak comparison] in comparison?.fallback() }
+        live.onFallback = { [weak self, weak document] in
+            guard let self, self.document === document else { return }
+            self.previewStopped()
+        }
         live.onError = { [weak comparison] file, line in comparison?.typesetError(file: file, line: line) }
         live.onFullPDF = { [weak self, weak document] in
             guard let self, self.document === document else { return }
@@ -91,13 +99,20 @@ extension ProjectModel {
 
     func activate(_ file: URL?, reason: String) {
         guard mainFile != file, file.map(index.documents.contains) ?? true else { return }
-        idleCompileWork?.cancel()
-        idleCompileWork = nil
         documentSwitch.cancel()
-        previewRetry?.cancel()
-        previewRetry = nil
-        document.close()
-        if let mainFile, index.documents.contains(mainFile) { inactive[mainFile] = document }
+        if let mainFile, index.documents.contains(mainFile) {
+            // The outgoing document can finish a saved edit in the background.
+            // Only the foreground document keeps Git observers and a live session.
+            document.forwardRequest = nil
+            document.comparison.suspendWatching()
+            stopLivePreview()
+            inactive[mainFile] = document
+        } else {
+            previewRetry?.cancel()
+            idleCompileWork?.cancel()
+            idleCompileWork = nil
+            document.close()
+        }
         document = file.flatMap { inactive.removeValue(forKey: $0) }
             ?? ProjectDocument(root: root, main: file, defaultDocument: initialDefault, settings: settings)
         compiler.engine = settings.engine
@@ -126,16 +141,20 @@ extension ProjectModel {
             comparison.refresh()
             if comparison.active { return }
         }
-        if !compiler.isRunning { compiler.run(clean: false, automatic: true) }
+        // An edit made during the switch will build after saving. Starting
+        // latexmk now would read the old file and immediately be superseded.
+        if !document.needsBuild && !compiler.isRunning { compiler.run(clean: false, automatic: true) }
         startLivePreview()
     }
 
     func closeProject() {
         previewAllowed = false
+        cancelAutosave()
         previewRetry?.cancel()
         documentSwitch.cancel()
         idleCompileWork?.cancel()
         document.close()
+        inactive.values.forEach { $0.close() }
     }
 
     /// Keep a valid default stable when an unrelated document appears.
@@ -144,7 +163,10 @@ extension ProjectModel {
         let previous = index
         index = next
         let documents = next.documents
-        inactive = inactive.filter { documents.contains($0.key) }
+        for (file, old) in inactive where !documents.contains(file) {
+            old.close()
+            inactive[file] = nil
+        }
         recentDocuments.removeAll { !documents.contains($0) }
         if documents.count < 2 { pinned = false }
         let configured = settings.mainFile.map { root.appendingPathComponent($0).standardizedFileURL }

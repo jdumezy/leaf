@@ -145,6 +145,7 @@ final class Sprig {
         state = .off
     }
 
+    var memoryPaused: Bool { pausedForMemory || Date() <= Self.pausedUntil }
     private var pausedForMemory = false
     private var permanent = false
     private var failures = 0
@@ -249,7 +250,7 @@ final class Sprig {
         if Self.active === self { Self.active = nil }
     }
 
-    fileprivate func fallBack(_ reason: String, counts: Bool = true) {
+    func fallBack(_ reason: String, counts: Bool = true) {
         LeafLog.event("live preview off: \(engineDescription): \(reason)")
         stop()
         state = .fallback("\(engineDescription): \(reason)")

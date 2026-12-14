@@ -5,9 +5,10 @@ import Vellum
 extension ProjectModel {
     func scheduleIdleCompile() {
         idleCompileWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.idleCompileWork = nil
-            self?.compiler.run(clean: false, automatic: true)
+        let work = DispatchWorkItem { [weak self, weak document] in
+            guard let self, self.document === document else { return }
+            self.idleCompileWork = nil
+            self.compiler.run(clean: false, automatic: true)
         }
         idleCompileWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
@@ -21,7 +22,7 @@ extension ProjectModel {
             // While the live preview runs, a build started by a pause in typing only refreshes its
             // references (reload below): swapping its PDF in would redraw every page for nothing
             // (and, for pdfLaTeX projects, flip between two typesettings). Run and ⌘S do show it.
-            let quietBuild = live.isRunning && compiler.diagnosticsAreAutomatic && displayedPDF != nil
+            let quietBuild = live.state == .live && compiler.diagnosticsAreAutomatic && displayedPDF != nil
             if !typedSince, !quietBuild, displayedPDF?.url != pdf || compiler.pdfGeneration != document.lastShownBuild {
                 document.lastShownBuild = compiler.pdfGeneration
                 show(pdf)
@@ -42,17 +43,18 @@ extension ProjectModel {
         }
     }
 
-    func show(_ url: URL, origin: PageOrigin? = nil) {
+    func show(_ url: URL, origin: PageOrigin? = nil, in target: ProjectDocument? = nil) {
+        let target = target ?? document
         displayCounter += 1
-        live.clearPageUpdate()
-        let origin = origin ?? .built(compiler.pdfGeneration)
+        target.live.clearPageUpdate()
+        let origin = origin ?? .built(target.compiler.pdfGeneration)
         let map: SyncTeX.Map?
         switch origin {
         case .live: map = nil
         case .comparison: map = SyncTeX.Map(pdf: url)
-        case .built: map = compiler.syncMap
+        case .built: map = target.compiler.syncMap
         }
-        displayedPDF = DisplayedPDF(url: url, generation: displayCounter, origin: origin, map: map)
+        target.displayedPDF = DisplayedPDF(url: url, generation: displayCounter, origin: origin, map: map)
     }
 
     var dirtyTexts: [URL: String] {
@@ -90,7 +92,7 @@ extension ProjectModel {
             let retry = DispatchWorkItem { [weak self, weak document] in
                 guard let self, self.document === document else { return }
                 self.startLivePreview()
-                if !self.live.isRunning { self.comparison.fallback() }
+                if self.previewRetry == nil && !self.live.isRunning { self.comparison.fallback() }
             }
             previewRetry = retry
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: retry)
@@ -103,8 +105,22 @@ extension ProjectModel {
     }
 
     func stopLivePreview() {
+        let interrupted = live.isRunning || previewRetry != nil || idleCompileWork != nil
         previewRetry?.cancel()
         previewRetry = nil
         live.stop()
+        if interrupted { previewStopped() }
+    }
+
+    /// Handover can interrupt an edit after autosave, or even before the
+    /// previous helper exits and this window's launch retry can run.
+    func previewStopped() {
+        if comparison.active {
+            comparison.fallback(after: 0.6)
+        } else if idleCompileWork != nil {
+            idleCompileWork?.cancel()
+            idleCompileWork = nil
+            compiler.run(clean: false, automatic: true)
+        }
     }
 }

@@ -17,8 +17,12 @@ final class ProjectRegistry {
         let m = ProjectModel(root: URL(fileURLWithPath: key, isDirectory: true))
         m.previewAllowed = false
         m.onSourceEdit = { [weak self, weak m] in
-            guard let m, !m.previewAllowed, m.settings.liveCompile, m.mainFile != nil else { return }
-            self?.assignPreview(to: m, reason: "edit")
+            guard let m, m.settings.liveCompile, m.mainFile != nil else { return }
+            if !m.previewAllowed {
+                self?.assignPreview(to: m, reason: "edit")
+            } else if m.live.state == .off && m.previewRetry == nil && !m.live.memoryPaused {
+                m.startLivePreview()
+            }
         }
         models[key] = m
         return m
@@ -276,7 +280,7 @@ private struct ProjectToolbar: ToolbarContent {
                     .help("Stop compilation (⌘.)")
             } else {
                 Menu {
-                    Button("Re-run from Scratch") { model.saveAll(); model.compiler.run(clean: true) }
+                    Button("Re-run from Scratch") { model.saveAndCompile(clean: true) }
                 } label: {
                     Label("Run", systemImage: "play.fill")
                 } primaryAction: {

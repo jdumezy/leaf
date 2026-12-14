@@ -33,6 +33,7 @@ final class TextBuffer {
     var markdownScrollY: Double = 0
     /// Bumped on every edit; used to debounce saves.
     private(set) var editGeneration = 0
+    private var notifiedVersion: Int?
     var onEdit: (() -> Void)?
     /// Your edits and the disk's touch the same lines: saving waits for a decision.
     private(set) var hasConflict = false
@@ -126,6 +127,10 @@ final class TextBuffer {
     func moved(to newURL: URL) { url = newURL }
 
     func noteEdit() {
+        // A character edit and the editor's textDidChange can both report
+        // the same mutation. Reloads and programmatic edits need only the first.
+        guard notifiedVersion != observer.version else { return }
+        notifiedVersion = observer.version
         editGeneration += 1
         onEdit?()
     }

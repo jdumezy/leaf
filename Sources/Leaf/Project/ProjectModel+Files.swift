@@ -28,6 +28,12 @@ extension ProjectModel {
                 guard let self, let buffer, !buffer.isMarkdown else { return }
                 self.lastChange = (buffer.url.standardizedFileURL, range, text)
                 self.comparison.edit(buffer, range: range, text: text)
+                for (main, other) in self.inactive where other.comparison.active && self.index.files(for: main).contains(buffer.url) {
+                    other.comparison.edit(buffer, range: range, text: text)
+                }
+                // Hand over only after updating the marked snapshot. A newly
+                // opened helper must never receive this delta a second time.
+                buffer.noteEdit()
             }
             buffer.onConflict = { [weak self, weak buffer] in
                 guard let self, let buffer else { return }
@@ -188,10 +194,12 @@ extension ProjectModel {
     func filesChanged(_ urls: [URL]) {
         let hitch = HitchLog.begin()
         defer { HitchLog.end(hitch, "project file watcher") }
+        let paths = Set(urls.lazy.filter { !$0.path.hasSuffix("/.git/index.lock") }.map(\.standardizedFileURL))
+        guard !paths.isEmpty else { return }
         var treeChanged = false
         var reloaded = false
         var bibChanged = false
-        for url in urls.map(\.standardizedFileURL) {
+        for url in paths {
             if url.path.contains("/.git/") { continue }
             if let buffer = buffers[url] {
                 if !FileManager.default.fileExists(atPath: url.path) {
@@ -200,7 +208,7 @@ extension ProjectModel {
                 } else if buffer.reloadFromDiskIfChanged() {
                     if !buffer.isMarkdown { reloaded = true }
                 }
-            } else {
+            } else if !FileNode.isHidden(url) {
                 treeChanged = true
             }
             if url.pathExtension == "bib" { bibChanged = true }
@@ -209,8 +217,7 @@ extension ProjectModel {
             tree = FileNode.scan(root)
         }
         if bibChanged { reindexBibliographies() }
-        let analysisInputChanged = treeChanged && urls.contains { ["tex", "sty", "ltx"].contains($0.pathExtension.lowercased()) }
-        let paths = Set(urls.map(\.standardizedFileURL))
+        let analysisInputChanged = treeChanged && paths.contains { ["tex", "sty", "ltx"].contains($0.pathExtension.lowercased()) }
         if paths.contains(where: { ["latexmkrc", ".latexmkrc"].contains($0.lastPathComponent) || $0 == mainFile }) {
             refreshEngineChoice()
         }
@@ -219,7 +226,6 @@ extension ProjectModel {
         if let mainFile, comparison.active, paths.contains(where: { buffers[$0] == nil && index.files(for: mainFile).contains($0) }) {
             comparison.refresh()
         }
-        if reloaded && settings.liveCompile && !comparison.active { compiler.run(clean: false, automatic: true) }
         git.refresh()
     }
 

@@ -9,6 +9,8 @@ final class GitService {
     private(set) var lastMessage: String?
     private(set) var lastCommitFailed = false
     private var checked = false
+    @ObservationIgnored private var checking = false
+    @ObservationIgnored private var checkAgain = false
 
     /// Posted after a commit from Leaf, so editors refresh their change bars.
     static let didCommit = Notification.Name("LeafGitDidCommit")
@@ -19,12 +21,21 @@ final class GitService {
     }
 
     func refresh() {
+        // A checkout or commit may deliver many batches while status is running.
+        // Keep one trailing query and never publish an older result over a newer one.
+        guard !checking else {
+            checkAgain = true
+            return
+        }
+        checking = true
         DispatchQueue.global(qos: .utility).async { [root] in
             let inside = Self.git(["rev-parse", "--is-inside-work-tree"], in: root)
             let isRepo = inside.status == 0 && inside.output.hasPrefix("true")
             var count = 0
             if isRepo {
-                let status = Self.git(["status", "--porcelain", "--", "."], in: root)
+                // Ordinary status creates .git/index.lock even when nothing changed.
+                // In a watched repository that would trigger another status forever.
+                let status = Self.git(["--no-optional-locks", "status", "--porcelain", "--", "."], in: root)
                 count = status.output.split(separator: "\n").count
             }
             DispatchQueue.main.async {
@@ -34,8 +45,13 @@ final class GitService {
                     LeafLog.event("git: \(root.path) \(isRepo ? "became a repository" : "is no longer a repository (.git gone)")")
                 }
                 self.checked = true
-                self.isRepository = isRepo
-                self.changedFiles = count
+                if self.isRepository != isRepo { self.isRepository = isRepo }
+                if self.changedFiles != count { self.changedFiles = count }
+                self.checking = false
+                if self.checkAgain {
+                    self.checkAgain = false
+                    self.refresh()
+                }
             }
         }
     }
