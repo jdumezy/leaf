@@ -236,7 +236,7 @@ final class PreviewUpdateTests: XCTestCase {
         m.filesChanged(noise)
         XCTAssertTrue(m.tree.allFiles.isEmpty)
         m.filesChanged(noise + [file])
-        XCTAssertEqual(m.tree.allFiles.map(\.url), [file])
+        XCTAssertEqual(m.tree.allFiles.map { $0.url.resolvingSymlinksInPath().path }, [file.resolvingSymlinksInPath().path])
     }
 
     func testBuildEventsPairExactlyOnce() throws {
