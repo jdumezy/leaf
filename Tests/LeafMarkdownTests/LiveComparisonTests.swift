@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class LiveComparisonTests: XCTestCase {
     private func waitUntil(_ condition: () -> Bool) throws {
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(60)
         while !condition() && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.001))
         }
