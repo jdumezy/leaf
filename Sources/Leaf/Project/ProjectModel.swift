@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import Vellum
 
-enum SidebarMode: String, CaseIterable, Identifiable {
+enum SidebarMode: String, Codable, CaseIterable, Identifiable {
     case files, structure, tags, search
     var id: String { rawValue }
 }
@@ -183,7 +183,7 @@ final class ProjectModel {
     private let analysisQueue = DispatchQueue(label: "Leaf project analysis", qos: .userInitiated)
     var indexedBibDates: [URL: Date] = [:]
 
-    init(root: URL) {
+    init(root: URL, restoring session: ProjectSession? = nil) {
         self.root = root
         LeafLog.event("opened project \(root.path)")
         let settings = ProjectSettings.load(from: root)
@@ -194,14 +194,25 @@ final class ProjectModel {
         self.tree = tree
         let index = MainFile(tree: tree)
         self.index = index
-        let main = index.defaultFile(in: root, settings: settings)
-        defaultDocument = main
-        initialDefault = main
-        document = ProjectDocument(root: root, main: main, defaultDocument: main, settings: settings)
+        let preferred = index.defaultFile(in: root, settings: settings)
+        defaultDocument = preferred
+        initialDefault = preferred
+        let saved = session?.document.map { root.appendingPathComponent($0).standardizedFileURL }
+        let restored = saved.flatMap { index.documents.contains($0) ? $0 : nil }
+        let main = restored ?? preferred
+        document = ProjectDocument(root: root, main: main, defaultDocument: preferred, settings: settings)
         self.git = GitService(root: root)
         connectDocument()
         if let main { recentDocuments = [main] }
-        restoreTabs()
+        if let session {
+            pinned = session.pinned && restored != nil && index.documents.count > 1
+            layout = session.layout
+            splitFraction = session.splitFraction
+            sidebarVisibility = session.sidebarHidden ? .detailOnly : .all
+            sidebarMode = session.sidebarMode
+            showIssues = session.showIssues
+        }
+        restoreTabs(resuming: session != nil)
         restoringTabs = false
         watcher = FileWatcher(root: root) { [weak self] urls in self?.filesChanged(urls) }
         reindexBibliographies()

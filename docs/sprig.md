@@ -144,16 +144,15 @@ client ──JSON lines──> sprig serve (process-group leader, watchdog)
    cap. After a fork the child gives itself private copies of the files it shares with its
    parent (the PDF being written is cloned with `clonefile` and `dup2`'d over the descriptor;
    files being read are reopened at the same offset), so snapshots never interfere.
-3. **Edits.** The host finds the first line TeX would read differently (trailing spaces and the
-   like don't count), kills the snapshots that had already read it, and writes
-   `resume <gen> <until> <emit> <overlay> <plan>` to the FIFO of the best remaining snapshot (the
-   plan says where to take snapshots, which pages to send and which lines changed; see
-   `read_plan`). The snapshot kills its previous head and forks a new one. The head typesets at
-   least `window` pages and up to the page where the old run read the line after the edit, then
-   parks, becoming the newest snapshot. After `idle_continue_ms` without edits it continues to
-   the end (complete PDF, valid snapshots further on). Edits that queue up while the host is busy
-   are applied together and typeset by one resume. A run of edits in the same paragraph gets an
-   edit-local snapshot right before it (`hot` in the plan).
+3. **Edits.** The host finds the first line TeX would read differently and drops snapshots that have already read it.
+   It writes the updated buffers and a plan describing which lines changed, which pages to send and where to take snapshots.
+   It sends `resume <gen> <until> <emit>` to the best remaining snapshot through its FIFO.
+   The snapshot kills its previous head and forks a new one.
+   The new head reads `ov/<gen>.txt` and `ov/<gen>.plan` under the live directory, so spaces in the directory name survive the handoff.
+   It typesets at least `window` pages and up to the page where the previous run read the line after the edit, then parks as the newest snapshot.
+   After `idle_continue_ms` without edits it continues to the end, producing a complete PDF and more snapshots.
+   Edits that queue up while the host is busy share one resume.
+   Repeated edits in a paragraph get a snapshot just before it (`hot` in the plan).
 4. **Visible pages first.** A head sends only changed pages that are on screen (or every changed
    page when the client has not said which are). A page counts as changed when the run read an
    edited line before shipping it. A visible page up to 3 pages past the window extends it; when

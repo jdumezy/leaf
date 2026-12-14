@@ -54,19 +54,24 @@ enum Main {
 struct LeafApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
+    private let firstProject = ProjectRegistry.shared.launchProjects.first
+
     var body: some Scene {
         Window("Projects", id: "welcome") {
             WelcomeView()
         }
         .defaultSize(width: 860, height: 540)
         .windowToolbarStyle(.unified)
-        .defaultLaunchBehavior(.presented)
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(firstProject == nil ? .presented : .suppressed)
 
         WindowGroup("Project", for: URL.self) { $url in
-            if let url {
-                ProjectWindow(root: url)
+            if let root = url ?? firstProject {
+                ProjectWindow(root: root)
             }
         }
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(firstProject == nil ? .suppressed : .presented)
         .windowToolbarStyle(.unified)
         .defaultSize(width: 1400, height: 900)
         .commands { LeafCommands() }
@@ -114,11 +119,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        ProjectOpener.shared.terminating = true
+        // Capture before close notifications release the projects.
+        rememberWindows()
         return .terminateNow
     }
 
+    private func rememberWindows() {
+        guard !ProjectOpener.shared.terminating else { return }
+        ProjectOpener.shared.terminating = true
+        ProjectRegistry.shared.saveSession()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        rememberWindows()
         ProjectRegistry.shared.saveEverything()
     }
 }
@@ -134,7 +147,12 @@ final class ProjectOpener {
     private var pending: [URL] = []
 
     func register(_ action: OpenWindowAction) {
+        let firstRegistration = openWindow == nil
         openWindow = action
+        if firstRegistration {
+            // The first project supplied the launch scene and this action.
+            for root in ProjectRegistry.shared.launchProjects.dropFirst() { action(value: root) }
+        }
         let queued = pending
         pending = []
         queued.forEach(open)

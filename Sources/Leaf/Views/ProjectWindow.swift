@@ -3,7 +3,24 @@ import SwiftUI
 /// One model and one window per project folder. SwiftUI may re-create views freely and
 /// may restore a window for a project that is also being opened, so windows are tracked here.
 final class ProjectRegistry {
-    static let shared = ProjectRegistry()
+    static let shared = ProjectRegistry(restoring: ProjectSession.load())
+    let launchProjects: [URL]
+    private var restoring: [String: ProjectSession]
+
+    init(restoring sessions: [ProjectSession] = []) {
+        launchProjects = sessions.map(\.root)
+        restoring = Dictionary(uniqueKeysWithValues: sessions.map { (Self.key($0.root), $0) })
+    }
+
+    func saveSession(to defaults: UserDefaults = .standard) {
+        // Open back to front so the key project is brought forward last.
+        let ordered = windows.sorted { $0.value.orderedIndex > $1.value.orderedIndex }
+        ProjectSession.save(ordered.compactMap { key, window in
+            guard let model = models[key] else { return nil }
+            return ProjectSession(model: model, frame: window.frameDescriptor)
+        }, to: defaults)
+    }
+
     private var models: [String: ProjectModel] = [:]
     private var windows: [String: NSWindow] = [:]
 
@@ -14,7 +31,7 @@ final class ProjectRegistry {
     func model(for root: URL) -> ProjectModel {
         let key = Self.key(root)
         if let m = models[key] { return m }
-        let m = ProjectModel(root: URL(fileURLWithPath: key, isDirectory: true))
+        let m = ProjectModel(root: URL(fileURLWithPath: key, isDirectory: true), restoring: restoring[key])
         m.previewAllowed = false
         m.onSourceEdit = { [weak self, weak m] in
             guard let m, m.settings.liveCompile, m.mainFile != nil else { return }
@@ -49,16 +66,18 @@ final class ProjectRegistry {
     /// The window already showing this project, if any.
     func window(for root: URL) -> NSWindow? {
         let key = Self.key(root)
-        if let w = windows[key], w.isVisible { return w }
-        windows[key] = nil
-        return nil
+        return windows[key]
     }
 
     /// Records `window` as the project's window. Returns false when another window already shows it.
     func claim(_ root: URL, window: NSWindow) -> Bool {
         let key = Self.key(root)
-        if let existing = windows[key], existing !== window, existing.isVisible { return false }
+        if let existing = windows[key], existing !== window { return false }
         windows[key] = window
+        if let session = restoring.removeValue(forKey: key) {
+            // Let SwiftUI finish applying its initial size and cascade first.
+            DispatchQueue.main.async { [weak window] in window?.setFrame(from: session.frame) }
+        }
         return true
     }
 

@@ -58,8 +58,6 @@ local MAXCREATE = 1000
 local MAXFIN   = tonumber(os.getenv("SPRIG_MAX_FINISHERS") or "3")
 local UNTIL    = tonumber(os.getenv("SPRIG_UNTIL") or "0")        -- park after this page (0: never)
 local EMIT     = tonumber(os.getenv("SPRIG_EMIT_UNTIL") or "0")   -- emit page PDFs up to this page
-local OVERLAY  = os.getenv("SPRIG_OVERLAY")
-local PLAN     = os.getenv("SPRIG_PLAN")                          -- see read_plan()
 local HEAD_TIMEOUT = tonumber(os.getenv("SPRIG_HEAD_TIMEOUT") or "300")
 local FIN_TIMEOUT  = 30
 -- "pdftex": the project's final engine is pdfLaTeX. Load luatex85 (pdfTeX primitive names such
@@ -319,10 +317,19 @@ local function filerec(p)
   return rec
 end
 
-local function apply_overlay(path)
-  if not path or path == "" or path == "-" then return end
-  local s = readfile(path)
-  if not s then return end
+-- The FIFO carries numbers only. LIVE can contain whitespace, including
+-- when the project name forms part of the cache directory.
+local function generation_file(ext)
+  local s = readfile(LIVE .. "/ov/" .. gen .. ext)
+  if not s then
+    emit({ ev = "error", msg = "Missing Sprig input " .. ext, gen = gen })
+    C._exit(1)
+  end
+  return s
+end
+
+local function apply_overlay()
+  local s = generation_file(".txt")
   local pos = 1
   while pos <= #s do
     local nl = sfind(s, "\n", pos, true); if not nl then break end
@@ -336,7 +343,7 @@ local function apply_overlay(path)
   end
 end
 
--- The host's plan for a run (root: SPRIG_PLAN; head: last argument of "resume"). Lines:
+-- The host's plan for a run. Lines:
 --   snap * | snap <page> <page> ...     where to take page snapshots
 --   want * | want <page> <page> ...     pages whose PDFs Leaf wants (visible pages)
 --   dirty * | dirty                     * : unknown, every page counts as changed; otherwise
@@ -352,13 +359,11 @@ local function page_set(rest)
   return t
 end
 
-local function read_plan(path)
+local function read_plan()
   snap_pages, want_pages, dirty, changed = nil, nil, nil, true
   hot_file, hot_line, hot_taken = nil, nil, false
   planned_upto = page
-  if not path or path == "" or path == "-" then return end
-  local s = readfile(path)
-  if not s then return end
+  local s = generation_file(".plan")
   for line in s:gmatch("[^\n]+") do
     local key, rest = smatch(line, "^(%S+)%s*(.-)$")
     if key == "snap" then snap_pages = page_set(rest)
@@ -542,7 +547,7 @@ local function park(kind)
         if not nl then break end
         local line = ssub(pending_cmd, 1, nl - 1)
         pending_cmd = ssub(pending_cmd, nl + 1)
-        local cmd, a, b, c, d, e = smatch(line, "^(%S+)%s*(%S*)%s*(%S*)%s*(%S*)%s*(%S*)%s*(%S*)")
+        local cmd, a, b, c = smatch(line, "^(%S+)%s*(%d*)%s*(%d*)%s*(%d*)$")
         if cmd == "quit" then
           if head then C.kill(head, SIGKILL) end
           C.unlink(fifo)
@@ -565,8 +570,8 @@ local function park(kind)
             pending, pending_file = nil, nil
             C.alarm(HEAD_TIMEOUT)
             privatize(list, "head")
-            apply_overlay(d)
-            read_plan(e)
+            apply_overlay()
+            read_plan()
             emit({ ev = "head", pid = C.getpid(), from = me, page = page, gen = gen, ms = ms() })
             return
           elseif pid > 0 then
@@ -951,8 +956,8 @@ if DLMODE then rawregister("find_image_file", guarded("find_image_file", find_im
 if DLMODE and tex.set_synctex_no_files then tex.set_synctex_no_files(1) end
 rawregister("show_error_message", guarded("show_error_message", show_error))
 
-apply_overlay(OVERLAY)
-read_plan(PLAN)
+apply_overlay()
+read_plan()
 -- lockdown happens at the first read of the main file: locking earlier breaks LuaTeX's own
 -- start-up code (luatex-core.lua), and no document code runs before that read.
 emit({ ev = "started", pid = C.getpid(), gen = gen })

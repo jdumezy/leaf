@@ -179,18 +179,10 @@ impl Engine {
             } else {
                 None
             };
-            let ov = match self.write_overlay(generation).and_then(|ov| {
-                Ok((
-                    ov,
-                    self.write_plan(generation, snap.as_ref(), want.as_ref(), hot.as_ref(), aux.as_deref())?,
-                ))
-            }) {
-                Ok(p) => p,
-                Err(e) => {
-                    out.push(obj(vec![("error", format!("overlay: {e}").into())]));
-                    return out;
-                }
-            };
+            if let Err(e) = self.write_inputs(generation, snap.as_ref(), want.as_ref(), hot.as_ref(), aux.as_deref()) {
+                out.push(obj(vec![("error", format!("overlay: {e}").into())]));
+                return out;
+            }
             // Typeset (and emit) at least `window` pages and up to the page after the one that
             // showed the edit; window 0 runs to the end without per-page PDFs.
             let (mut until, mut emit) = match (window, target) {
@@ -222,7 +214,7 @@ impl Engine {
                     emit = emit.max(last);
                 }
             }
-            let line = format!("resume {generation} {until} {emit} {} {}\n", ov.0, ov.1);
+            let line = format!("resume {generation} {until} {emit}\n");
             let fifo = self.live(&format!("ctl/{}", s.pid)).display().to_string();
             if sys::alive(s.pid) && sys::write_fifo(&fifo, &line) {
                 self.until = until;

@@ -114,10 +114,8 @@ final class Sprig {
         try? FileManager.default.removeItem(at: caches.appendingPathComponent("Leaf/live", isDirectory: true))
     }
 
-    static var helper: URL? {
-        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sprig")
-        return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
-    }
+    @ObservationIgnored var helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sprig")
+    @ObservationIgnored var script = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/sprig.lua")
 
     var isRunning: Bool { state == .starting || state == .live }
 
@@ -157,7 +155,7 @@ final class Sprig {
     func start(root: URL, main: URL, choice: Compiler.EngineChoice, aux: URL, buffers: [URL: String], pages: Int) {
         guard !isRunning, Date() > Self.pausedUntil else { return }
         if case .fallback = state { return }
-        guard let helper = Self.helper else {
+        guard FileManager.default.isExecutableFile(atPath: helper.path) else {
             state = .fallback("the live engine is not part of this build")
             permanent = true
             return
@@ -173,7 +171,7 @@ final class Sprig {
         p.executableURL = helper
         p.arguments = ["serve"]
         var env = ProcessInfo.processInfo.environment
-        env["SPRIG_LUA"] = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/sprig.lua").path
+        env["SPRIG_LUA"] = script.path
         env["PATH"] = Toolchain.environment["PATH"] ?? env["PATH"]
         p.environment = env
         let stdin = Pipe(), stdout = Pipe()
@@ -413,9 +411,12 @@ final class Sprig {
                     Self.removeLater(previous, after: 5)
                 }
             }
-        } else if event["error"] != nil, let file = event["file"] as? String, let line = event["line"] as? Int {
+        } else if event["error"] != nil {
+            let generation = event["gen"] as? Int
+            let file = event["file"] as? String ?? ""
+            let line = event["line"] as? Int ?? 0
             DispatchQueue.main.async {
-                guard self.session === session else { return }
+                guard self.session === session, generation.map(self.accepts) ?? true else { return }
                 self.onError?(file, line)
             }
         } else if let reason = event["fallback"] as? String {

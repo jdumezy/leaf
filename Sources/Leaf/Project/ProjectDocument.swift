@@ -76,7 +76,7 @@ extension ProjectModel {
             guard let self, self.document === document else { return }
             self.previewStopped()
         }
-        live.onError = { [weak comparison] file, line in comparison?.typesetError(file: file, line: line) }
+        live.onError = { [weak comparison] file, line in comparison?.liveError(file: file, line: line) }
         live.onFullPDF = { [weak self, weak document] in
             guard let self, self.document === document else { return }
             self.liveProducedPDF()

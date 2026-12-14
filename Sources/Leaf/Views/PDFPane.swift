@@ -271,6 +271,18 @@ struct PDFPane: View {
     }
 }
 
+extension Sprig.PageUpdate {
+    @MainActor
+    func apply(to view: VellumView, completion: @escaping (Bool) -> Void) {
+        switch content {
+        case .pdf(let data, let pdfPage):
+            view.apply(page: page, data: data, pdfPage: pdfPage, generation: generation, completion: completion)
+        case .displayList(let source):
+            view.apply(livePage: source, completion: completion)
+        }
+    }
+}
+
 /// The PDF pages, drawn by Vellum (no PDFKit).
 private struct VellumPane: NSViewRepresentable {
     let document: ProjectDocument
@@ -352,12 +364,7 @@ private struct VellumPane: NSViewRepresentable {
         }
         if let livePage, c.liveSerial != livePage.serial {
             c.liveSerial = livePage.serial
-            switch livePage.content {
-            case .pdf(let data, let pdfPage):
-                view.apply(page: livePage.page, data: data, pdfPage: pdfPage, generation: livePage.generation) { [weak view] _ in refind(view, c) }
-            case .displayList(let source):
-                view.apply(livePage: source) { [weak view] _ in refind(view, c) }
-            }
+            livePage.apply(to: view) { [weak view] _ in refind(view, c) }
         }
         if c.zoomRequest != zoomRequest.id {
             c.zoomRequest = zoomRequest.id

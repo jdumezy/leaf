@@ -49,11 +49,10 @@ impl Engine {
         } else {
             self.write_destinations();
         }
-        let overlay = self.write_overlay(self.generation)?;
         self.remember_view();
         self.dirty = None;
         let snap = self.snapshot_plan(0);
-        let plan = self.write_plan(self.generation, snap.as_ref(), None, None, None)?;
+        self.write_inputs(self.generation, snap.as_ref(), None, None, None)?;
         let main = self.cfg.main.clone();
         let dir = main.parent().ok_or("main file has no directory")?.to_path_buf();
         let name = main.file_name().ok_or("bad main file")?.to_string_lossy().to_string();
@@ -100,8 +99,6 @@ impl Engine {
             .env("SPRIG_UNTIL", "0")
             .env("SPRIG_EMIT_UNTIL", self.cfg.emit_root.to_string())
             .env("SPRIG_HEAD_TIMEOUT", self.cfg.head_timeout.to_string())
-            .env("SPRIG_OVERLAY", &overlay)
-            .env("SPRIG_PLAN", &plan)
             .stdin(Stdio::null())
             .stdout(term)
             .stderr(term2);
@@ -167,8 +164,8 @@ impl Engine {
     }
 
     /// The overlay file of a run: every text held in memory, as `path\nbyte length\ntext\n`
-    /// records (sprig.lua, apply_overlay). Returns its path.
-    pub(super) fn write_overlay(&self, generation: u32) -> Result<String, String> {
+    /// records (sprig.lua, apply_overlay).
+    fn write_overlay(&self, generation: u32) -> Result<(), String> {
         let path = self.live(&format!("ov/{generation}.txt"));
         let mut buf: Vec<u8> = Vec::new();
         for (p, t) in &self.texts {
@@ -179,20 +176,21 @@ impl Engine {
             buf.extend_from_slice(t.as_bytes());
             buf.push(b'\n');
         }
-        fs::write(&path, buf).map_err(|e| e.to_string())?;
-        Ok(path.display().to_string())
+        fs::write(path, buf).map_err(|e| e.to_string())
     }
 
-    /// The plan file of a run (format in sprig.lua, read_plan): where to take page
+    /// Write both inputs before starting or resuming a generation.
+    /// The plan (sprig.lua, read_plan) specifies where to take page
     /// snapshots, which pages Leaf wants as PDFs, and what changed since the last full PDF.
-    pub(super) fn write_plan(
+    pub(super) fn write_inputs(
         &self,
         generation: u32,
         snap: Option<&Vec<u32>>,
         want: Option<&Vec<u32>>,
         hot: Option<&(String, i64)>,
         aux: Option<&Path>,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
+        self.write_overlay(generation)?;
         let path = self.live(&format!("ov/{generation}.plan"));
         let list = |v: Option<&Vec<u32>>| match v {
             None => "*".to_string(),
@@ -214,8 +212,7 @@ impl Engine {
                 }
             }
         }
-        fs::write(&path, s).map_err(|e| e.to_string())?;
-        Ok(path.display().to_string())
+        fs::write(path, s).map_err(|e| e.to_string())
     }
 
     /// Kill one snapshot and remove its FIFO and private copies of written files.

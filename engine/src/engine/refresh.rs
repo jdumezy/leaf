@@ -139,14 +139,10 @@ impl Engine {
         let generation = self.generation;
         self.remember_view();
         let snap = self.snapshot_plan(0);
-        let plan = self.write_overlay(generation).and_then(|ov| {
-            Ok((
-                ov,
-                self.write_plan(generation, snap.as_ref(), Some(&vec![]), None, Some(&dir))?,
-            ))
-        });
-        let Ok((ov, plan)) = plan else { return vec![] };
-        let line = format!("resume {generation} 0 0 {ov} {plan}\n");
+        if self.write_inputs(generation, snap.as_ref(), Some(&vec![]), None, Some(&dir)).is_err() {
+            return vec![];
+        }
+        let line = format!("resume {generation} 0 0\n");
         let fifo = self.live(&format!("ctl/{}", start.pid)).display().to_string();
         if !(sys::alive(start.pid) && sys::write_fifo(&fifo, &line)) {
             return vec![];

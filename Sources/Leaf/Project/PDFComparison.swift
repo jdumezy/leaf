@@ -315,9 +315,17 @@ final class PDFComparison {
         if model.previewRetry == nil && !model.live.isRunning { fallback() }
     }
 
+    /// Nonstop mode can still send pages and done after a TeX error. Retire
+    /// that session before it can cancel the fallback or publish a broken PDF.
+    func liveError(file: String, line: Int) {
+        guard active, let document, document.live.isRunning else { return }
+        LeafLog.event("compare path=latexmk reason=live-error file=\((file as NSString).lastPathComponent) line=\(line)")
+        document.live.stop()
+        fallback(after: 0.6)
+    }
+
     /// Retry the nearest marked region just once, without replaying old TeX.
-    @discardableResult
-    func typesetError(file: String, line: Int) -> Bool {
+    private func typesetError(file: String, line: Int) -> Bool {
         guard active, let main, let model, document?.compiler.state == .succeeded, !file.isEmpty else { return false }
         let url = URL(fileURLWithPath: file, relativeTo: main.deletingLastPathComponent()).standardizedFileURL
         guard let doc = marked[url], let text = model.text(of: url),

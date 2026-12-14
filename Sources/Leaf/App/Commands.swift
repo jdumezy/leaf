@@ -126,7 +126,7 @@ struct LeafCommands: Commands {
     }
 }
 
-enum EditorLayout: String, CaseIterable, Identifiable {
+enum EditorLayout: String, Codable, CaseIterable, Identifiable {
     case tex, split, pdf
     var id: String { rawValue }
     func title(markdown: Bool) -> String {

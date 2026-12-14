@@ -166,14 +166,15 @@ extension ProjectModel {
         UserDefaults.standard.set(selectedFile.map(projectPath), forKey: tabsKey + ":selected")
     }
 
-    func restoreTabs() {
+    func restoreTabs(resuming: Bool) {
         let saved = UserDefaults.standard.stringArray(forKey: tabsKey) ?? []
         let selected = UserDefaults.standard.string(forKey: tabsKey + ":selected")
         for rel in saved {
             let url = root.appendingPathComponent(rel).standardizedFileURL
             if FileManager.default.fileExists(atPath: url.path) { select(url) }
         }
-        if index.documents.count > 1, let mainFile {
+        if resuming && saved.isEmpty { return }
+        if !resuming, index.documents.count > 1, let mainFile {
             select(mainFile)
         } else if let selected, case let url = root.appendingPathComponent(selected).standardizedFileURL,
            openTabs.contains(url) {
