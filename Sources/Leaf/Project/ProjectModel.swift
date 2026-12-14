@@ -164,6 +164,13 @@ final class ProjectModel {
         var generation: Int
         let origin: PageOrigin
         let map: SyncTeX.Map?
+        var stage: URL?
+        var liveIndex: SyncTeXIndex?
+        var glyphPages: [Int: SourcePage] = [:]
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.generation == rhs.generation && lhs.url == rhs.url && lhs.origin == rhs.origin && lhs.map == rhs.map
+        }
     }
     var displayedPDF: DisplayedPDF? {
         get { document.displayedPDF }

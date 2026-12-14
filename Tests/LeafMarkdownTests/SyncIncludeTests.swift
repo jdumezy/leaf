@@ -111,6 +111,33 @@ final class SyncIncludeTests: XCTestCase {
         XCTAssertNil(resolver(chapter + "\n\\more").resolve(body, hint: (bbl, 0)))
     }
 
+    func testBoundedRepeatedWordAndRejectedHint() {
+        let map = resolver("it\nAbove the valley\nit\nBelow the bridge\nit")
+        var request = click("it")
+        request.above = [.init(text: "Above the valley", file: "main.tex", line: 2)]
+        request.below = [.init(text: "Below the bridge", file: "main.tex", line: 4)]
+        XCTAssertEqual(map.resolve(request, hint: nil)?.line, 2)
+        request.rejected = true
+        XCTAssertEqual(map.resolve(request, hint: (main, 4))?.line, 2)
+        let tied = map.resolve(click("it"), hint: nil)
+        XCTAssertEqual(tied?.line, 0)
+        XCTAssertEqual(map.reason(for: tied, hint: nil), "bound-guess")
+    }
+
+    func testPrintedCompoundPartAndOperatorWithoutMap() {
+        let map = resolver("A well-formed graph.\n$\\log x$")
+        XCTAssertEqual(map.resolve(click("formed"), hint: nil)?.column, 7)
+        XCTAssertEqual(map.resolve(click("log"), hint: nil)?.line, 1)
+    }
+
+    func testNeighborPhraseCannotOverruleGlyph() {
+        let map = resolver("A formula $x$ here.\n\nThe next sentence is long.")
+        var request = click(")", after: "The next sentence is long.")
+        request.sourceFile = main.path
+        request.sourceLine = 1
+        XCTAssertEqual(map.resolve(request, hint: (main, 0))?.line, 0)
+    }
+
     func testTexURLAddsExtension() {
         let base = URL(fileURLWithPath: "/p/manuscript")
         XCTAssertEqual(ProjectModel.texURL("chap/intro", relativeTo: base).path, "/p/manuscript/chap/intro.tex")

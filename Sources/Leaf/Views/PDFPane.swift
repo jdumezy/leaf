@@ -44,11 +44,17 @@ enum SyncTeX {
 
         private let document: Stamp
         private let sidecar: Stamp
+        let file: URL
 
         init?(pdf: URL) {
-            guard let document = Stamp(pdf),
-                  let sidecar = Stamp(pdf.deletingPathExtension().appendingPathExtension("synctex.gz")),
+            guard let document = Stamp(pdf) else { return nil }
+            let candidates = ["synctex.gz", "synctex"].compactMap { ext -> (URL, Stamp)? in
+                let url = pdf.deletingPathExtension().appendingPathExtension(ext)
+                return Stamp(url).map { (url, $0) }
+            }
+            guard let (url, sidecar) = candidates.max(by: { $0.1.modified < $1.1.modified }),
                   sidecar.modified >= document.modified else { return nil }
+            file = url
             self.document = document
             self.sidecar = sidecar
         }
@@ -56,6 +62,8 @@ enum SyncTeX {
 
     static func lookup(_ click: SourceClick, main: URL, pdf: URL, shown: ProjectModel.DisplayedPDF?,
                        build: Int, running: Bool) -> (hint: (URL, Int)?, reason: String) {
+        if click.rejected { return (nil, "rejected") }
+        if click.fromSyncTeX { return (sourceHint(click, main: main, pdf: pdf), "synctex-page") }
         if case .live = click.origin {
             let hint = sourceHint(click, main: main, pdf: pdf)
             return (hint, hint == nil ? "live-no-glyph" : "glyph")
@@ -105,10 +113,12 @@ enum SyncTeX {
     }
 
     static func sourceHint(_ click: SourceClick, main: URL, pdf: URL) -> (URL, Int)? {
-        if case .live = click.origin, let path = click.sourceFile, let line = click.sourceLine, line > 0 {
+        if click.rejected { return nil }
+        if let path = click.sourceFile, let line = click.sourceLine, line > 0 {
             let file = URL(fileURLWithPath: path, relativeTo: main.deletingLastPathComponent())
             return (file.standardizedFileURL, max(0, line - 1))
         }
+        if click.fromSyncTeX { return nil }
         if case .live = click.origin { return nil }
         let point = click.wordPoint ?? CGPoint(x: click.x, y: click.y)
         return backward(pdf: pdf, page: click.page + 1, x: point.x, y: point.y)
@@ -167,6 +177,7 @@ struct PDFPane: View {
                 let reading = model.pdfReadingMode
                 let document = model.document
                 VellumPane(document: document, shown: shown, livePage: model.live.pageUpdate,
+                           onDisplay: { page, n in model.checkMap(page, number: n) },
                            comparison: model.comparison, tab: model.selectedFile, comparing: model.comparison.enabled,
                            dark: dark, reading: reading, syncTarget: model.pdfSyncTarget,
                            forwardRequest: document.forwardRequest, onForward: { request, view in
@@ -275,8 +286,8 @@ extension Sprig.PageUpdate {
     @MainActor
     func apply(to view: VellumView, completion: @escaping (Bool) -> Void) {
         switch content {
-        case .pdf(let data, let pdfPage):
-            view.apply(page: page, data: data, pdfPage: pdfPage, generation: generation, completion: completion)
+        case .pdf(let data, let pdfPage, let sheet):
+            view.apply(page: page, data: data, pdfPage: pdfPage, generation: generation, sheet: sheet, completion: completion)
         case .displayList(let source):
             view.apply(livePage: source, completion: completion)
         }
@@ -288,6 +299,7 @@ private struct VellumPane: NSViewRepresentable {
     let document: ProjectDocument
     let shown: ProjectModel.DisplayedPDF
     var livePage: Sprig.PageUpdate?
+    let onDisplay: (SourcePage, Int) -> Void
     let comparison: PDFComparison
     let tab: URL?
     let comparing: Bool
@@ -326,6 +338,7 @@ private struct VellumPane: NSViewRepresentable {
         defer { HitchLog.end(hitch, "PDF pane update") }
         let onCommandClick = onCommandClick, onSelect = onSelect
         view.onSourceClick = onCommandClick
+        view.onDisplay = onDisplay
         view.setRemovals(comparison.removals, label: comparison.label)
         view.onRemovalSelected = comparison.selectedRemoval
         let c = context.coordinator
@@ -353,8 +366,13 @@ private struct VellumPane: NSViewRepresentable {
             c.forwardID = nil
             c.generation = shown.generation
             c.url = shown.url
-            let maps = shown.url == document.live.fullPDF ? document.live.glyphPages : [:]
-            view.load(url: shown.url, origin: shown.origin, glyphPages: maps) { [weak view] in
+            let root = document.compiler.root, main = document.compiler.mainFile
+            view.load(url: shown.url, origin: shown.origin, glyphPages: shown.glyphPages, index: {
+                if case .live = shown.origin { return shown.liveIndex }
+                guard let main, let map = shown.map, SyncTeX.Map(pdf: shown.url) == map,
+                      let data = SyncTeXIndex.read(map.file), SyncTeX.Map(pdf: shown.url) == map else { return nil }
+                return SyncTeXIndex(data, main: main, root: root, stage: shown.stage)
+            }) { [weak view] in
                 if let position = c.position {
                     view?.restore(position)
                     c.position = nil

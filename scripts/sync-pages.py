@@ -39,7 +39,7 @@ def capture(args):
             if "fallback" in event:
                 raise RuntimeError(event)
             if "dl" in event:
-                fonts = event.get("fonts") or fonts
+                fonts = event.get("font_table") or event.get("fonts") or fonts
                 page = event["page"]
                 shutil.copyfile(event["dl"], pages / f"{page}.dl")
                 shutil.copyfile(fonts, pages / f"{page}.fonts")

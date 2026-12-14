@@ -54,7 +54,13 @@ extension ProjectModel {
         case .comparison: map = SyncTeX.Map(pdf: url)
         case .built: map = target.compiler.syncMap
         }
-        target.displayedPDF = DisplayedPDF(url: url, generation: displayCounter, origin: origin, map: map)
+        var shown = DisplayedPDF(url: url, generation: displayCounter, origin: origin, map: map)
+        if case .live = origin, url == target.live.fullPDF {
+            shown.liveIndex = target.live.fullIndex
+            shown.glyphPages = target.live.glyphPages
+        }
+        if case .comparison = origin { shown.stage = target.comparison.displayedBuild?.source }
+        target.displayedPDF = shown
     }
 
     var dirtyTexts: [URL: String] {

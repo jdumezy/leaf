@@ -21,6 +21,24 @@ final class ForwardResolverTests: XCTestCase {
         return SourcePage(list: list, number: 1, generation: 42)
     }
 
+    func testMapCheckRejectsStaleLinesInBothDirections() throws {
+        let root = main.deletingLastPathComponent()
+        let rows = [("one small boat", 1), ("sails across", 2), ("an open sea", 3)]
+        let valid = page(rows), stale = page(rows)
+        let check = PageMapCheck(valid, root: root, main: main, buffers: [main: rows.map(\.0).joined(separator: "\n")])
+        XCTAssertEqual(check.matched, 3)
+        XCTAssertFalse(valid.mapRejected)
+        let other = "old\ndifferent\nwrong"
+        let bad = PageMapCheck(stale, root: root, main: main, buffers: [main: other])
+        XCTAssertEqual(bad.matched, 0)
+        XCTAssertTrue(bad.failed)
+        let click = try XCTUnwrap(stale.selectionStart(page: 0, range: 0..<1))
+        XCTAssertTrue(click.rejected)
+        XCTAssertNil(SyncTeX.sourceHint(click, main: main, pdf: main))
+        let resolver = ForwardResolver(pages: [stale], main: main, file: main)
+        XCTAssertNil(resolver.resolve(ForwardSource(other), line: 0, column: 0) { _, _ in nil })
+    }
+
     func testCaretAndLiveChapterAcrossPages() throws {
         let text = "% comment\r\n🍃 First leaf then last leaf"
         let caret = ForwardSource.position(text, offset: text.utf16.count - 2)

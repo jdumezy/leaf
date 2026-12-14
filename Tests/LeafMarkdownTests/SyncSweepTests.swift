@@ -14,7 +14,7 @@ final class SyncSweepTests: XCTestCase {
         let bibs: [String]
     }
 
-    private func samples(_ text: PageText, _ line: PageText.Line) -> [Range<Int>] {
+    func samples(_ text: PageText, _ line: PageText.Line) -> [Range<Int>] {
         var words = [Range<Int>]()
         var i = line.range.lowerBound
         while i < line.range.upperBound {

@@ -19,7 +19,7 @@ final class Sprig {
     struct PageUpdate {
         enum Content {
             /// Page `pdfPage` of the PDF `data` (usually a one-page PDF, `pdfPage` 1).
-            case pdf(Data, pdfPage: Int)
+            case pdf(Data, pdfPage: Int, sheet: SyncTeXIndex.Sheet)
             case displayList(SourcePage)
         }
         let serial: Int
@@ -38,6 +38,7 @@ final class Sprig {
     /// The newest complete live PDF (a private copy: the engine deletes its own files).
     private(set) var fullPDF: URL?
     private(set) var fullGeneration = 0
+    private(set) var fullIndex: SyncTeXIndex?
     // Snapshot on "done", including lists SwiftUI coalesced before updating the view.
     // These pages own their fonts and files, independent of the helper's lifetime.
     private(set) var glyphPages: [Int: SourcePage] = [:]
@@ -54,8 +55,8 @@ final class Sprig {
     private var input: FileHandle?
     private let writeQueue = DispatchQueue(label: "leaf.live.write")
     private var newestGeneration = -1
-    /// Set when a reload is sent: the engine then numbers its runs from 1 again.
-    private var reloadSent = false
+    private var reloadsPending = 0
+    private var completedGeneration = -1
     private var serial = 0
     private var stopping = false
     private var unexpectedExits = 0
@@ -66,7 +67,10 @@ final class Sprig {
     // A previous helper may still drain its pipe during a comparison toggle.
     // Keep partial lines, font tables and queued UI events scoped to one launch.
     private final class Session: @unchecked Sendable {
+        let main: URL
+        init(main: URL) { self.main = main }
         var lineBuffer = Data()
+        var fontPath: String?
         var fontTable: FontTable?
     }
     private var session: Session?
@@ -178,7 +182,7 @@ final class Sprig {
         p.standardInput = stdin
         p.standardOutput = stdout
         p.standardError = FileHandle.nullDevice
-        let session = Session()
+        let session = Session(main: main)
         self.session = session
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -200,7 +204,8 @@ final class Sprig {
         lastEditAt = nil
         newestGeneration = -1
         pendingPages.removeAll()
-        reloadSent = false
+        reloadsPending = 0
+        completedGeneration = -1
         state = .starting
 
         var open: [String: Any] = [
@@ -304,7 +309,8 @@ final class Sprig {
     func reload(aux: URL) {
         guard isRunning else { return }
         LeafLog.event("live preview reloading: reference files changed, \(engineDescription)")
-        reloadSent = true
+        reloadsPending += 1
+        pageUpdate = nil
         send(["reload": true, "aux": aux.path])
     }
 
@@ -316,16 +322,12 @@ final class Sprig {
 
     // MARK: Events
 
-    /// Whether output from run `generation` is current, recording it as the newest if so.
-    /// After a reload the engine counts from 1 again: the first lower number starts the new count.
+    // Reload has an explicit pipe barrier. Two consecutive roots can both
+    // be generation one, and a late finisher can arrive after its full PDF.
     private func accepts(_ generation: Int) -> Bool {
-        guard state == .live else { return false }
-        if generation < newestGeneration, reloadSent {
-            reloadSent = false
-            pendingPages.removeAll()
-            newestGeneration = -1
-        }
-        guard generation >= newestGeneration else { return false }
+        guard state == .live, reloadsPending == 0, generation > completedGeneration,
+              generation >= newestGeneration else { return false }
+        if generation != newestGeneration { pendingPages.removeAll() }
         newestGeneration = generation
         return true
     }
@@ -354,7 +356,22 @@ final class Sprig {
     }
 
     private func handle(_ event: [String: Any], session: Session) {
-        if event["opened"] != nil {
+        func index() -> SyncTeXIndex? {
+            guard let path = event["synctex"] as? String,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+            return SyncTeXIndex(data, main: session.main, cutPage: event["page"] as? Int)
+        }
+        if event["reloaded"] != nil {
+            session.fontTable = nil
+            session.fontPath = nil
+            DispatchQueue.main.async {
+                guard self.session === session else { return }
+                self.reloadsPending = max(0, self.reloadsPending - 1)
+                self.newestGeneration = -1
+                self.completedGeneration = -1
+                self.pendingPages.removeAll()
+            }
+        } else if event["opened"] != nil {
             DispatchQueue.main.async {
                 guard self.session === session else { return }
                 self.startTimeout?.cancel()
@@ -362,34 +379,34 @@ final class Sprig {
                 self.unexpectedExits = 0
                 if self.visiblePages != nil { self.send(["visible": Self.visibleRange(self.visiblePages)]) }
             }
-        } else if let page = event["page"] as? Int, let path = event["dl"] as? String {
-            let generation = event["gen"] as? Int ?? 0
-            if let path = event["fonts"] as? String {
+        } else if let page = event["page"] as? Int, let generation = event["gen"] as? Int,
+                  event["dl"] != nil || event["pdf"] != nil {
+            if let path = (event["font_table"] ?? event["fonts"]) as? String, path != session.fontPath {
                 session.fontTable = try? FontTable(data: Data(contentsOf: URL(fileURLWithPath: path)))
+                session.fontPath = session.fontTable == nil ? nil : path
             }
-            guard let fonts = session.fontTable,
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                  let list = try? DisplayList(data: data, fonts: fonts) else { return }
-            let source = SourcePage(list: list, number: page, generation: generation)
+            // A fallback event can contain BOTH a partial list and its real PDF.
+            let content: PageUpdate.Content
+            if let path = event["dl"] as? String, let fonts = session.fontTable,
+               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               let list = try? DisplayList(data: data, fonts: fonts), !list.fallback, event["dl_fallback"] == nil {
+                content = .displayList(SourcePage(list: list, number: page, generation: generation))
+            } else if let path = event["pdf"] as? String,
+                      let data = try? Data(contentsOf: URL(fileURLWithPath: path)), let sheet = index()?.sheets[page] {
+                content = .pdf(data, pdfPage: event["pdf_page"] as? Int ?? page, sheet: sheet)
+            } else {
+                LeafLog.event("live map unavailable page=\(page) generation=\(generation)")
+                return
+            }
             DispatchQueue.main.async {
                 guard self.session === session, self.accepts(generation) else { return }
-                self.pendingPages[page] = source
-                guard !list.fallback else { return }
+                if case .displayList(let source) = content { self.pendingPages[page] = source }
                 LeafLog.note("live page \(page) updated")
                 self.serial += 1
-                self.pageUpdate = PageUpdate(serial: self.serial, generation: generation, page: page, content: .displayList(source))
-            }
-        } else if let page = event["page"] as? Int, let path = event["pdf"] as? String {
-            let generation = event["gen"] as? Int ?? 0
-            // Older engines send a PDF of pages 1…n and no "pdf_page".
-            let pdfPage = event["pdf_page"] as? Int ?? page
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
-            DispatchQueue.main.async {
-                guard self.session === session, self.accepts(generation) else { return }
-                self.serial += 1
-                self.pageUpdate = PageUpdate(serial: self.serial, generation: generation, page: page, content: .pdf(data, pdfPage: pdfPage))
+                self.pageUpdate = PageUpdate(serial: self.serial, generation: generation, page: page, content: content)
             }
         } else if let generation = event["done"] as? Int, let path = event["pdf"] as? String {
+            let sources = index()
             // A private copy, so the file stays while it is on screen.
             let copy = copies.appendingPathComponent("live-\(generation)-\(UUID().uuidString.prefix(6)).pdf")
             guard (try? FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: copy)) != nil else { return }
@@ -398,13 +415,18 @@ final class Sprig {
                     try? FileManager.default.removeItem(at: copy)
                     return
                 }
+                guard let sources, let count = event["pages"] as? Int, count > 0,
+                      sources.sheets.count == count, (1...count).allSatisfy({ sources.sheets[$0] != nil }) else {
+                    Self.removeLater(copy, after: 0)
+                    self.fallBack("missing or incomplete live SyncTeX")
+                    return
+                }
+                self.completedGeneration = generation
+                self.fullIndex = sources
                 let previous = self.fullPDF
                 self.fullPDF = copy
                 self.fullGeneration = generation
-                if let count = event["pages"] as? Int {
-                    self.pendingPages = self.pendingPages.filter { $0.key <= count }
-                }
-                self.glyphPages = self.pendingPages
+                self.glyphPages = self.pendingPages.filter { $0.key <= count }
                 self.onFullPDF?()
                 // Keep the previous copy a moment: the view may still be reading it.
                 if let previous {

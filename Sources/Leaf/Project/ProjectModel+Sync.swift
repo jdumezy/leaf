@@ -2,11 +2,13 @@ import Foundation
 import Vellum
 
 extension ProjectModel {
-    var syncPDF: URL? { comparison.displayedBuild == nil ? compiler.pdfURL : displayedPDF?.url }
+    var syncPDF: URL? { displayedPDF?.stage == nil ? compiler.pdfURL : displayedPDF?.url }
 
     func syncInput(_ file: URL) -> URL {
-        guard let stage = comparison.displayedBuild?.source.standardizedFileURL, file.path.hasPrefix(root.standardizedFileURL.path + "/") else { return file }
-        return stage.appendingPathComponent(String(file.path.dropFirst(root.standardizedFileURL.path.count + 1)))
+        let prefix = root.standardizedFileURL.path + "/"
+        let path = file.standardizedFileURL.path
+        guard let stage = displayedPDF?.stage, path.hasPrefix(prefix) else { return file }
+        return stage.appendingPathComponent(String(path.dropFirst(prefix.count)))
     }
 
     /// Show the editor's caret position in the PDF (⇧⌘J).
@@ -51,13 +53,16 @@ extension ProjectModel {
             DispatchQueue.global(qos: .userInitiated).async { [weak view] in
                 let resolver = ForwardResolver(pages: snapshot.pages, main: main, file: request.file)
                 let result = resolver.resolve(ForwardSource(text), line: request.line, column: request.column) { line, col in
-                    guard let pdf else { return nil }
+                    guard let pdf, snapshot.pages.contains(where: {
+                        $0.origin == shown.origin && !$0.hasSheet && !$0.mapRejected
+                    }) else { return nil }
                     let guess = SyncTeX.checked(origin: shown.origin, pdf: pdf, shown: shown, build: build, running: running) {
                         SyncTeX.forward(pdf: pdf, file: input, line: line, column: col)
                     }.hint
                     // A built document can already contain individual live patches.
                     guard let guess, snapshot.pages.indices.contains(guess.page - 1),
-                          snapshot.pages[guess.page - 1].origin == shown.origin else { return nil }
+                          snapshot.pages[guess.page - 1].origin == shown.origin,
+                          !snapshot.pages[guess.page - 1].mapRejected else { return nil }
                     return guess
                 }
                 DispatchQueue.main.async { [weak view] in
@@ -130,7 +135,7 @@ extension ProjectModel {
         let pdf = syncPDF ?? compiler.buildDirectory.appendingPathComponent(main.deletingPathExtension().lastPathComponent + ".pdf")
         let shown = displayedPDF, build = compiler.pdfGeneration, running = compiler.isRunning
         let root = root, buffers = dirtyTexts, bib = bib, current = document
-        let stage = comparison.displayedBuild?.source.standardizedFileURL
+        let stage = shown?.stage?.standardizedFileURL
         DispatchQueue.global(qos: .userInitiated).async {
             let lookup = SyncTeX.lookup(click, main: main, pdf: pdf, shown: shown, build: build, running: running)
             let original = lookup.hint.map { file, line in

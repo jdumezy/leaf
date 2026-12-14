@@ -89,6 +89,7 @@ long read(int, char *, unsigned long);
 int clonefile(const char *, const char *, unsigned int);
 int truncate(const char *, long);
 int unlink(const char *);
+int rename(const char *, const char *);
 unsigned int alarm(unsigned int);
 int waitpid(int, int *, int);
 int kill(int, int);
@@ -160,6 +161,7 @@ local overlay = {}         -- tracked path -> text from the editor
 local consumed = {}        -- tracked path -> lines handed to TeX (HUGE once closed or at EOF)
 local wmap = {}            -- name written with \openout -> actual private path
 local nwrites = 0
+local syncfile = nil       -- private SyncTeX stream, including its inherited prefix
 local outpdf = nil         -- actual path of this process's PDF
 local CWD = lfs.currentdir()
 local untracked = nil      -- path prefixes that are never edited (TeX Live trees, live dir)
@@ -434,16 +436,27 @@ local function to_devnull(fd)
 end
 
 -- Copy the first `off` bytes of `src` into `dst` (an APFS clone when possible).
-local function copy_prefix(src, dst, off)
+local function copy_prefix(entry, dst)
+  local src, off = entry.path, entry.off
   C.unlink(dst)
-  if C.clonefile(src, dst, 0) ~= 0 then
-    local s = readfile(src) or ""
-    local f = io.open(dst, "wb")
-    if not f then return false end
-    f:write(ssub(s, 1, off))
-    f:close()
+  if off == 0 then
+    -- Before the first page, TeX often still holds the entire prefix in
+    -- stdio. The child already inherited it, so there is nothing to clone.
+    return C.creat(dst, 384)
   end
-  return C.truncate(dst, off) == 0
+  if C.clonefile(src, dst, 0) ~= 0 then
+    -- A runner can publish its completed sidecar between fork and clone.
+    -- The inherited descriptor still identifies the original inode.
+    if C.fcntl(entry.fd, F_GETPATH, pathptr) == 0 then src = ffi_string(pathbuf) end
+    local s = readfile(src)
+    if not s or #s < off then return -1 end
+    local f = io.open(dst, "wb")
+    if not f then return -1 end
+    local ok = f:write(ssub(s, 1, off))
+    if not f:close() or not ok then return -1 end
+  end
+  if C.truncate(dst, off) ~= 0 then return -1 end
+  return C.open(dst, O_WRONLY)
 end
 
 local basenames = {}       -- private path -> original file name
@@ -452,6 +465,7 @@ local function origname(p) return basenames[p] or basename(p) end
 local function remap(old, new)
   basenames[new] = origname(old)
   if outpdf == old then outpdf = new end
+  if syncfile == old or smatch(old, "%.synctex%(busy%)$") then syncfile = new end
   for k, v in pairs(wmap) do if v == old then wmap[k] = new end end
 end
 
@@ -462,26 +476,21 @@ local function privatize(list, kind, pdfdst)
     if e.w then
       local inlive = ssub(e.path, 1, #LIVE + 1) == LIVE .. "/"
       local islog = ssub(e.path, -4) == ".log"
-      if kind == "fin" and e.path == outpdf and pdfdst then
-        if copy_prefix(e.path, pdfdst, e.off) then
-          local nfd = C.open(pdfdst, O_WRONLY)
-          C.lseek(nfd, e.off, SEEK_SET) C.dup2(nfd, e.fd) C.close(nfd)
-          outpdf = pdfdst
-        else
-          to_devnull(e.fd)
-        end
-      elseif kind == "fin" or islog or not inlive then
-        to_devnull(e.fd)
-      else
-        local dst = sfmt("%s/w/%d-%d-%s", LIVE, me, i, origname(e.path))
-        if copy_prefix(e.path, dst, e.off) then
-          local nfd = C.open(dst, O_WRONLY)
-          C.lseek(nfd, e.off, SEEK_SET) C.dup2(nfd, e.fd) C.close(nfd)
-          remap(e.path, dst)
-        else
-          to_devnull(e.fd)
-        end
+      local dst
+      if kind == "fin" then
+        if e.path == outpdf then dst = pdfdst end
+        if e.path == syncfile then dst = pdfdst .. ".synctex" end
+      elseif inlive and not islog then
+        dst = sfmt("%s/w/%d-%d-%s", LIVE, me, i, origname(e.path))
       end
+      local nfd = dst and copy_prefix(e, dst) or -1
+      if nfd >= 0 and C.lseek(nfd, e.off, SEEK_SET) == e.off and C.dup2(nfd, e.fd) >= 0 then
+        remap(e.path, dst)
+      else
+        if e.path == syncfile then syncfile = nil end
+        to_devnull(e.fd)
+      end
+      if nfd >= 0 then C.close(nfd) end
     else
       local nfd = C.open(e.path, O_RDONLY)
       if nfd >= 0 then C.lseek(nfd, e.off, SEEK_SET) C.dup2(nfd, e.fd) C.close(nfd) end
@@ -660,7 +669,7 @@ local function pgf_resources()
   return out
 end
 
-local function spawn_finisher()
+local function spawn_finisher(files)
   reap()
   while nfin >= MAXFIN do
     local pid = C.waitpid(-1, wstatus, 0)
@@ -669,7 +678,7 @@ local function spawn_finisher()
     if snapkids[pid] then snapkids[pid] = nil nalive = nalive - 1 end
   end
   if not outpdf then return end
-  local list = open_files()
+  local list = files or open_files()
   local pg, g = page, gen
   local pid = C.fork()
   if pid == 0 then
@@ -681,7 +690,7 @@ local function spawn_finisher()
     local okr, res = pcall(pgf_resources)
     if not okr then res = {} end
     rawregister("wrapup_run", function()
-      emit({ ev = "page", page = pg, gen = g, pdf = dst, ms = ms(), res = #res > 0 and res or nil })
+      emit({ ev = "page", page = pg, gen = g, pdf = dst, synctex = syncfile, ms = ms(), res = #res > 0 and res or nil })
       C._exit(0)
     end)
     rawregister("stop_run", function() end)
@@ -898,6 +907,20 @@ end
 local function stop_page()
   if role ~= "runner" then return end
   page = page + 1
+  -- LuaTeX closes by renaming a process-global jobname.synctex(busy). A
+  -- finisher must never rename another runner's stream. Move the open inode
+  -- before the first fork at shipout. Subsequent forks clone it in privatize.
+  local files
+  if page == 1 and not syncfile then
+    files = open_files()
+    for _, e in ipairs(files) do
+      if e.w and ssub(e.path, 1, #LIVE + 1) == LIVE .. "/" and smatch(e.path, "%.synctex%(busy%)$") then
+        local dst = sfmt("%s/w/%d-run.synctex", LIVE, C.getpid())
+        if C.rename(e.path, dst) == 0 then remap(e.path, dst) e.path = dst end
+        break
+      end
+    end
+  end
   local fin = page <= EMIT and changed and (want_pages == nil or want_pages[page] == true)
   local dl = dl_pending
   dl_pending = nil
@@ -905,15 +928,15 @@ local function stop_page()
   emit({ ev = "shipped", page = page, gen = gen, ms = ms(), changed = changed, fin = fin })
   if not host_alive() then C._exit(0) end
   if fin and dl and not dl.path then
-    spawn_finisher() -- a page the display list can't express: its PDF, as without display lists
+    spawn_finisher(files) -- a page the display list can't express: its PDF, as without display lists
   elseif fin and dl and dl.delivered then
     -- published by the shipout filter already (early publication)
   elseif fin and dl then
     emit({ ev = "dl", page = page, gen = gen, dl = dl.path, fonts = displaylist.tablepath() or "", ms = ms(),
            fallback = dl.why, pdf = (dl.why or DLCHECK) and true or nil })
-    if dl.why or DLCHECK then spawn_finisher() end
+    if dl.why or DLCHECK then spawn_finisher(files) end
   elseif fin then
-    spawn_finisher()
+    spawn_finisher(files)
   end
   if UNTIL > 0 and page >= UNTIL then pending = "park" else pending = "page" end
   pending_file = nil
@@ -940,7 +963,9 @@ local function open_read_first(path)
         -- compare with what it read (.aux, .toc, ...: reference refresh).
         local writes = {}
         for k, v in pairs(wmap) do writes[k] = v end
-        emit({ ev = "done", pdf = outpdf or "", pages = page, gen = gen, ms = ms(), cow = cow_faults(), writes = writes })
+        local sidecar = sfmt("%s/pages/g%d-%d.synctex", LIVE, gen, C.getpid())
+        if not syncfile or C.rename(syncfile, sidecar) ~= 0 then sidecar = nil end
+        emit({ ev = "done", pdf = outpdf or "", synctex = sidecar, pages = page, gen = gen, ms = ms(), cow = cow_faults(), writes = writes })
       end
     end, "sprig")
   end
@@ -953,7 +978,6 @@ rawregister("find_write_file", guarded("find_write_file", find_write))
 rawregister("find_output_file", guarded("find_output_file", find_output))
 rawregister("stop_page_number", guarded("stop_page_number", stop_page))
 if DLMODE then rawregister("find_image_file", guarded("find_image_file", find_image)) end
-if DLMODE and tex.set_synctex_no_files then tex.set_synctex_no_files(1) end
 rawregister("show_error_message", guarded("show_error_message", show_error))
 
 apply_overlay()

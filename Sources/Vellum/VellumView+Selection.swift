@@ -155,10 +155,11 @@ extension VellumView {
         }
         let (i, range) = first
         let page = pages[i]
-        guard let start = page.source.selectionStart(page: page.sourceIndex, range: range, within: crop(i)) else {
+        guard var start = page.source.selectionStart(page: page.sourceIndex, range: range, within: crop(i)) else {
             onSelection?(nil)
             return
         }
+        start.pageCount = document?.pages.count
         // Compare mode: which blue addition the selection starts in (left edge, middle of its first line).
         let addition = page.source.text.rects(range, within: crop(i)).first.flatMap { r in
             page.source.addition(at: CGPoint(x: r.minX + 1, y: r.maxY - min(r.height, 12) / 2))
@@ -193,8 +194,9 @@ extension VellumView {
         let display = CGPoint(x: (p.x - frame.minX) * size.width / frame.width,
                               y: size.height - (p.y - frame.minY) * size.height / frame.height)
         let point = display.applying(page.geometry.displayToPage)
-        let click = page.source.sourceClick(page: page.sourceIndex, at: point, within: page.geometry.crop)
+        var click = page.source.sourceClick(page: page.sourceIndex, at: point, within: page.geometry.crop)
         clearSelection()
+        click.pageCount = document?.pages.count
         onSourceClick?(click)
     }
 
@@ -291,7 +293,31 @@ extension SourcePage {
             if lo > 0, text.glyphs[lo - 1].lineEnd, !click.before.hasSuffix("-") { click.before += "\n" }
             if text.glyphs[hi - 1].lineEnd { click.after = "\n" + click.after }
         }
-        if let files = list?.fonts.files, !text.glyphs.isEmpty,
+        let files = sourceFiles
+        click.rejected = mapRejected
+        click.fromSyncTeX = sheet != nil
+        if let selected {
+            let rect = text.glyphs[selected].rect
+            // Restrict anchors to this column. Content stream order can
+            // interleave columns, floats and running heads.
+            let nearby = text.lines.filter { line in
+                !line.range.contains(selected) && abs(line.rect.midY - rect.midY) > 2 &&
+                line.rect.minX - 24 <= rect.midX && line.rect.maxX + 24 >= rect.midX &&
+                (crop?.intersects(line.rect) ?? true)
+            }.sorted { abs($0.rect.midY - rect.midY) < abs($1.rect.midY - rect.midY) }
+            for line in nearby {
+                let higher = line.rect.midY > rect.midY
+                let rows = higher ? click.above : click.below
+                if rows.count >= 6 || (rows.count >= 2 && !click.rejected && rows.last?.line != nil) { continue }
+                let tag = line.range.compactMap { text.glyphs[$0].source }.first {
+                    files.indices.contains($0.file) && $0.line > 0
+                }
+                let row = SourceClick.Row(text: text.string(line.range, within: crop),
+                                          file: tag.map { files[$0.file] }, line: tag?.line)
+                if higher { click.above.append(row) } else { click.below.append(row) }
+            }
+        }
+        if !files.isEmpty, !text.glyphs.isEmpty,
            let i = selected ?? text.caret(at: point, within: crop) {
             let index = min(i, text.glyphs.count - 1)
             func location(_ n: Int) -> (Int, Int)? {
@@ -316,7 +342,7 @@ extension SourcePage {
                 click.sourceLine = line
             }
         }
-        if case .live = origin, let glyphPage, glyphPage.list != nil {
+        if click.sourceLine == nil, case .live = origin, let glyphPage, glyphPage.list != nil {
             // A resumed run can reuse earlier pages. For a list from a previous
             // run require matching text at the same position before using it.
             let mapped = glyphPage.sourceClick(page: page, at: point, within: crop)
@@ -324,6 +350,7 @@ extension SourcePage {
                 (click.word != nil && click.word == mapped.word &&
                  click.before.suffix(16) == mapped.before.suffix(16) &&
                  click.after.prefix(16) == mapped.after.prefix(16)) {
+                click.fromSyncTeX = false
                 click.sourceFile = mapped.sourceFile
                 click.sourceLine = mapped.sourceLine
             }

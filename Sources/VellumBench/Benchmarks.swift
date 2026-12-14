@@ -107,7 +107,7 @@ func displayListLive(_ args: [String]) {
     let view = makeView()
     view.dark = args.contains("--dark")
     var loaded = false
-    view.load(url: URL(fileURLWithPath: args[2]), keepPosition: false) { loaded = true }
+    view.load(url: URL(fileURLWithPath: args[2]), keepPosition: false, completion: { loaded = true })
     spin(until: { loaded })
     view.updateRenders()
     spin(until: { view.shownKey(n - 1)?.pixelWidth ?? 0 > 1000 })

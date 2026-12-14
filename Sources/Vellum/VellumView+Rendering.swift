@@ -59,6 +59,9 @@ extension VellumView {
             present(i, desired: desired, thumb: thumb)
             if let s = layer.shown {
                 if s.content == content { layer.shownPage = page }
+                if shown.contains(i), let onDisplay, let displayed = layer.shownPage, displayed.source.beginCheck() {
+                    onDisplay(displayed.source, displayed.sourceIndex)
+                }
                 pinned.insert(s)
             }
             pinned.formUnion(layer.tileKeys)

@@ -17,10 +17,29 @@ public final class SourcePage: @unchecked Sendable {
     public let origin: PageOrigin
     /// The display list paired with a complete live PDF, used for source lookup only.
     let glyphPage: SourcePage?
+    let sheet: SyncTeXIndex.Sheet?
+    public var sourceFiles: [String] { list?.fonts.files ?? sheet?.files ?? [] }
+    public var hasSheet: Bool { sheet != nil }
+    private var checking = false
+    private var rejected = false
+    public var mapRejected: Bool { lock.withLock { rejected } }
+
+    /// The same plot can be rendered repeatedly at different scales and
+    /// crops. Schedule at most one validation for the underlying page.
+    func beginCheck() -> Bool {
+        lock.withLock {
+            if checking { return false }
+            checking = true
+            return true
+        }
+    }
+
+    public func rejectMap() { lock.withLock { rejected = true } }
+
     /// A complete live PDF can have a companion display list. A retained
     /// page from an earlier generation may have different text or geometry.
     public var forwardPage: SourcePage {
-        if case .live = origin, let glyphPage, glyphPage.origin == origin { return glyphPage }
+        if sheet == nil, !mapRejected, case .live = origin, let glyphPage, glyphPage.origin == origin { return glyphPage }
         return self
     }
 
@@ -75,7 +94,8 @@ public final class SourcePage: @unchecked Sendable {
     private var _links: [PageLink]?
 
     public init?(document: CGPDFDocument, number: Int, fingerprint: Int? = nil, anchors: [String: CGPoint] = [:],
-                 origin: PageOrigin = .built(0), glyphPage: SourcePage? = nil) {
+                 origin: PageOrigin = .built(0), glyphPage: SourcePage? = nil, sheet: SyncTeXIndex.Sheet? = nil) {
+        self.sheet = sheet
         self.origin = origin
         self.glyphPage = glyphPage
         self.anchors = anchors
@@ -93,6 +113,7 @@ public final class SourcePage: @unchecked Sendable {
 
     public init(list: DisplayList, number: Int, generation: Int = 0) {
         origin = .live(generation)
+        sheet = nil
         glyphPage = nil
         pdf = nil
         document = nil
@@ -123,7 +144,8 @@ public final class SourcePage: @unchecked Sendable {
         lock.lock()
         if let t = _text { lock.unlock(); return t }
         lock.unlock()
-        let t = list.map { DisplayListText.text(of: $0) } ?? ContentStreamText.text(of: self)
+        let raw = list.map { DisplayListText.text(of: $0) } ?? ContentStreamText.text(of: self)
+        let t = sheet?.mapped(raw, media: mediaBox) ?? raw
         lock.lock(); _text = _text ?? t; let result = _text!; lock.unlock()
         return result
     }
@@ -169,7 +191,8 @@ public final class VellumDocument: @unchecked Sendable {
     }
 
     /// Opens PDF data (copied in memory: the file can be rewritten by TeX meanwhile).
-    public convenience init?(data: Data, origin: PageOrigin = .built(0), glyphPages: [Int: SourcePage] = [:]) {
+    public convenience init?(data: Data, origin: PageOrigin = .built(0), glyphPages: [Int: SourcePage] = [:],
+                             index: SyncTeXIndex? = nil) {
         guard let provider = CGDataProvider(data: data as CFData), let pdf = CGPDFDocument(provider),
               pdf.numberOfPages > 0 else { return nil }
         var pages: [SourcePage] = []
@@ -178,7 +201,7 @@ public final class VellumDocument: @unchecked Sendable {
         for n in 1...pdf.numberOfPages {
             guard let dict = pdf.page(at: n)?.dictionary,
                   let page = SourcePage(document: pdf, number: n, anchors: anchors[dict] ?? [:],
-                                        origin: origin, glyphPage: glyphPages[n]) else { return nil }
+                                        origin: origin, glyphPage: glyphPages[n], sheet: index?.sheets[n]) else { return nil }
             pages.append(page)
         }
         self.init(pages: pages, pdf: pdf)

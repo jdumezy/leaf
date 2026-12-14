@@ -11,6 +11,7 @@ final class SourceResolver {
         var length = 0
         var fallback = false
         var neighbor = false
+        var guessed = false
         var found: Bool { length > 0 }
     }
 
@@ -105,7 +106,7 @@ final class SourceResolver {
 
     private func allowed(_ url: URL) -> Bool {
         let path = url.resolvingSymlinksInPath().path
-        return path.hasPrefix(root.path + "/") && !path.hasPrefix(build.path + "/")
+        return path.hasPrefix(root.path + "/") && (build == root || !path.hasPrefix(build.path + "/"))
     }
 
     private func load(_ file: URL, buffers: [URL: String]) {
@@ -113,6 +114,7 @@ final class SourceResolver {
               allowed(file), let text = buffers[file] ?? (try? String(contentsOf: file, encoding: .utf8)) else { return }
         let input = Input(file, text: text)
         inputs[file] = input
+        index(input, text: text)
         for (line, s) in input.lines.enumerated() where s.contains("\\") {
             let code = Self.code(s)
             for (name, _) in MainFile.includes(in: code) {
@@ -142,10 +144,10 @@ final class SourceResolver {
             // A line break can split either an ordinary word or a hyphenated compound.
             if !value.isEmpty, click.before.hasSuffix("-"), !left.isEmpty {
                 let first = left.removeFirst()
-                spellings = [first + value, first + "-" + value]
+                spellings = [first + value, first + "-" + value, value]
             } else if !value.isEmpty, click.word?.hasSuffix("-") == true, !right.isEmpty {
                 let last = right.removeFirst()
-                spellings = [value + last, value + "-" + last]
+                spellings = [value + last, value + "-" + last, value]
             } else {
                 spellings = value.isEmpty ? [] : [value]
             }
@@ -170,21 +172,134 @@ final class SourceResolver {
         }
     }
 
+    private struct Anchor: Hashable {
+        let file: URL
+        let line: Int
+    }
+
+    /// A frame end or the glue ending a paragraph can own many different
+    /// words. Index printable triples separately from raw TeX tokens.
+    private var phrases = [String: [Target]]()
+    // TeX can print individual parts of a compound, or a named operator
+    // such as \log. Preserve the editor offsets of these smaller words too.
+    private var parts = [String: [Target]]()
+    private var order = [URL]()
+    private var generators = [Anchor]()
+
+    private func index(_ input: Input, text: String) {
+        order.append(input.file)
+        let source = ForwardSource(text)
+        for (line, range) in source.lines.enumerated() {
+            if source.generated.contains(line) || source.paragraphs.contains(line) {
+                generators.append(Anchor(file: input.file, line: line))
+            }
+            for word in source.words[range] where input.occurrences[word.value] == nil {
+                parts[word.value, default: []].append(Target(file: input.file, line: line,
+                    column: word.range.location, length: word.range.length))
+            }
+            for i in range.dropLast(2) {
+                let key = source.words[i...i+2].map(\.value).joined(separator: " ")
+                let hits = source.words[i...i+2].map {
+                    Target(file: input.file, line: line, column: $0.range.location, length: $0.range.length)
+                }
+                // A repeated phrase is not an independent anchor.
+                phrases[key] = phrases[key] == nil ? hits : []
+            }
+        }
+    }
+
+    private static func pieces(_ text: String) -> [String] {
+        text.precomposedStringWithCompatibilityMapping.lowercased().matches(of: /\p{L}+|\p{N}+/).map { String($0.0) }
+    }
+
+    private func phrase(_ click: SourceClick, hint: (URL, Int)?) -> Target? {
+        let word = Self.pieces(click.word ?? "")
+        guard word.count == 1 else { return nil }
+        let left = Self.pieces(click.before.components(separatedBy: "\n").last ?? "")
+        let right = Self.pieces(click.after.components(separatedBy: "\n").first ?? "")
+        let words = left + word + right
+        guard words.count >= 3 else { return nil }
+        let start = min(max(left.count - 1, 0), words.count - 3)
+        let key = words[start...start+2].joined(separator: " ")
+        guard let hits = phrases[key], !hits.isEmpty else { return nil }
+        var target = hits[left.count - start]
+        target.fallback = target.file != hint?.0 || target.line != hint?.1
+        return target
+    }
+
+    /// Use the nearest independently placed row on each side. Check file
+    /// membership and the actual words before trusting a numerical bound.
+    private func anchor(_ rows: [SourceClick.Row], rejected: Bool) -> Anchor? {
+        for row in rows {
+            let words = Self.pieces(row.text)
+            for i in words.indices.dropLast(2) {
+                if let hit = phrases[words[i...i+2].joined(separator: " ")]?.first {
+                    return Anchor(file: hit.file, line: hit.line)
+                }
+            }
+            guard !rejected, let name = row.file, let n = row.line, n > 0 else { continue }
+            let file = URL(fileURLWithPath: name, relativeTo: main.deletingLastPathComponent()).standardizedFileURL
+            guard let input = inputs[file], input.lines.indices.contains(n - 1) else { continue }
+            let source = Set(Self.pieces(input.lines[n - 1]))
+            if words.contains(where: { $0.count >= 3 && source.contains($0) }) {
+                return Anchor(file: file, line: n - 1)
+            }
+        }
+        return nil
+    }
+
+    private struct Bounds {
+        let above, below: Anchor?
+        var guess: Anchor? {
+            guard let a = above, let b = below, a.file == b.file, a.line <= b.line else { return above ?? below }
+            return Anchor(file: a.file, line: (a.line + b.line) / 2)
+        }
+
+        func contains(_ file: URL, _ line: Int) -> Bool {
+            guard let a = above, let b = below, a.file == file, b.file == file, a.line <= b.line else { return false }
+            return (a.line...b.line).contains(line)
+        }
+    }
+
     private struct Match {
         let input: Input
         let token: Token
         let score: Int
         let distance: Int
+        var bounded = false
     }
 
     func resolve(_ click: SourceClick, hint: (URL, Int)?) -> Target? {
-        if let target = match(click, hint: hint) { return target }
+        let hint = click.rejected ? nil : hint.map { ($0.0.standardizedFileURL, $0.1) }
+        if let hit = phrase(click, hint: hint) { return hit }
+        let bounds = Bounds(above: anchor(click.above, rejected: click.rejected),
+                            below: anchor(click.below, rejected: click.rejected))
+        if let target = match(click, hint: hint, bounds: bounds) { return target }
         // A generated file can own the SyncTeX box for an unrelated running
         // head or the last paragraph of the preceding chapter.
-        return generatedLine(click, extension: hint?.0.pathExtension)
+        if let hit = generatedLine(click, extension: hint?.0.pathExtension) { return hit }
+        if let guess = bounds.guess {
+            return Target(file: guess.file, line: guess.line, fallback: true, guessed: true)
+        }
+        // A page consisting entirely of macro output may have no literal
+        // text anywhere in the project. Only guess at a real generator.
+        if click.wordPoint != nil, let pages = click.pageCount, pages > 0, !generators.isEmpty {
+            let position = Double(min(max(0, click.page), pages - 1)) / Double(pages)
+            var guess = generators[min(generators.count - 1, Int(position * Double(generators.count)))]
+            // Even when a paragraph's generated words cannot validate a
+            // page, its own generating command is a useful last resort.
+            if let path = click.sourceFile, let line = click.sourceLine, line > 0 {
+                let file = URL(fileURLWithPath: path, relativeTo: main.deletingLastPathComponent()).standardizedFileURL
+                if let nearby = generators.filter({ $0.file == file }).min(by: {
+                    abs($0.line - (line - 1)) < abs($1.line - (line - 1))
+                }), abs(nearby.line - (line - 1)) <= 2 { guess = nearby }
+            }
+            return Target(file: guess.file, line: guess.line, fallback: true, guessed: true)
+        }
+        return nil
     }
 
-    private func match(_ click: SourceClick, hint: (URL, Int)?) -> Target? {
+    private func match(_ click: SourceClick, hint: (URL, Int)?, bounds: Bounds) -> Target? {
         let file = hint?.0.standardizedFileURL
         let line = hint?.1 ?? 0
         let source = file.flatMap { inputs[$0] }
@@ -199,13 +314,23 @@ final class SourceResolver {
             return input.lines[...line].lastIndex { $0.contains("\\begin{\(end.1)}") }
         }
         var best: Match?
+        var bestSource: Match?
         var tied = false
+        let nearby = bounds.guess
         func consider(_ input: Input, word: String) {
             for index in input.occurrences[word] ?? [] {
                 let token = input.tokens[index]
                 if input.file.pathExtension == "bbl", let key, input.keys[token.line] != key { continue }
-                let distance = input.file == file ? abs(line - token.line) : Int.max
+                let bounded = bounds.contains(input.file, token.line)
+                let distance: Int
+                if let nearby, nearby.file == input.file, bounded || file == nil {
+                    distance = abs(nearby.line - token.line)
+                } else {
+                    distance = input.file == file ? abs(line - token.line) : Int.max
+                }
                 var score = context.score(input.tokens, index)
+                if input.file == file, line == token.line { score += 3 }
+                if context.spellings.count > 1, word != context.spellings.last { score += 8 }
                 if let blockStart, input.file == file, (blockStart...line).contains(token.line) {
                     // A drawing command often repeats the node's name to connect it.
                     if !input.lines[token.line].contains("\\draw") { score += 4 }
@@ -215,36 +340,41 @@ final class SourceResolver {
                     if input.lines[token.line].range(of: "{\(word)}", options: .caseInsensitive) != nil { score += 4 }
                 }
                 if let b = best {
-                    if score < b.score || score == b.score && distance > b.distance { continue }
-                    if score == b.score && distance == b.distance {
-                        tied = tied || input.file != b.input.file || token.line != b.token.line
-                        continue
-                    }
+                    if b.bounded && !bounded { continue }
+                    if b.bounded == bounded {
+                        if score < b.score { continue }
+                        if score == b.score {
+                            tied = tied || input.file != b.input.file || token.line != b.token.line
+                            if distance >= b.distance { continue }
+                        } else { tied = false }
+                    } else { tied = false }
                 }
-                best = Match(input: input, token: token, score: score, distance: distance)
-                tied = false
+                best = Match(input: input, token: token, score: score, distance: distance, bounded: bounded)
+                if input.file.pathExtension != "bbl" { bestSource = best }
             }
         }
         for word in context.spellings {
-            for input in inputs.values { consider(input, word: word) }
-            if key != nil || hint == nil, let bibliography { consider(bibliography, word: word) }
+            for file in order { if let input = inputs[file] { consider(input, word: word) } }
+        }
+        if key != nil || hint == nil, let bibliography {
+            for word in context.spellings { consider(bibliography, word: word) }
         }
         // A generated section number can spuriously match a number in a
         // formula. Prefer the actual heading when its title follows the click.
         if click.word?.first?.isNumber == true, !isBib, blockStart == nil,
+           (click.sourceLine == nil || click.fromSyncTeX),
            let nearby = neighbors(of: click, hint: hint), let input = inputs[nearby.file],
            Self.isHeading(input.lines[nearby.line]) {
             return nearby
         }
         if let m = best, !tied, m.input.file.pathExtension == "bbl" {
-            if m.score >= 4 || m.distance <= 1 && m.token.word.count >= 4 {
-                return entry(in: m.input, line: m.token.line)
-            }
+            if m.score >= 4 || m.distance <= 1 && m.token.word.count >= 4,
+               let hit = entry(in: m.input, line: m.token.line) { return hit }
         }
-        if let m = best, !tied, inputs[m.input.file] != nil,
-           m.distance <= 3 || m.score >= 6 || (!isBib && (m.score >= 4 || m.token.word.count >= 4)) {
+        if let m = bestSource,
+           !isBib || m.distance <= 3 || m.score >= 6 {
             return Target(file: m.input.file, line: m.token.line, column: m.token.range.location,
-                          length: m.token.range.length, fallback: m.distance != 0)
+                          length: m.token.range.length, fallback: m.input.file != file || m.token.line != line, guessed: tied)
         }
 
         // A label, accent or split word may not occur literally in the .bbl.
@@ -270,7 +400,27 @@ final class SourceResolver {
            let index = input.lines.firstIndex(where: { Self.code($0).contains(/\\(?:bibliography\{|printbibliography\b)/) }) {
             return Target(file: main, line: index, fallback: true)
         }
-        if isBib { return match(click, hint: nil) }
+        if isBib { return match(click, hint: nil, bounds: bounds) }
+        for word in context.spellings {
+            guard let candidates = parts[word] else { continue }
+            let inside = candidates.filter { bounds.contains($0.file, $0.line) }
+            let pool = inside.isEmpty ? candidates : inside
+            func distance(_ t: Target) -> Int {
+                if t.file == file { return abs(t.line - line) }
+                if let nearby, nearby.file == t.file { return abs(t.line - nearby.line) }
+                return Int.max
+            }
+            if var hit = pool.min(by: { distance($0) < distance($1) }) {
+                hit.fallback = hit.file != file || hit.line != line
+                hit.guessed = hit.fallback && pool.contains { $0.file != hit.file || $0.line != hit.line }
+                return hit
+            }
+        }
+        // A phrase beside punctuation or a formula is not evidence that
+        // the clicked glyph belongs to a different source line.
+        if click.sourceLine != nil, !click.fromSyncTeX, let source, source.lines.indices.contains(line) {
+            return Target(file: source.file, line: line)
+        }
         if let nearby = neighbors(of: click, hint: hint) { return nearby }
 
         // Macro-generated text may have no literal spelling in any input. Stay in
@@ -410,6 +560,7 @@ final class SourceResolver {
     }
 
     func reason(for target: Target?, hint: (URL, Int)?) -> String {
+        if target?.guessed == true { return "bound-guess" }
         if let hint, inputs[hint.0] == nil, hint.0.pathExtension != "bbl" { return "outside-inputs" }
         if let hint, let input = inputs[hint.0], !input.lines.indices.contains(hint.1) { return "line-out-of-range" }
         guard let target else { return "no-unique-match" }

@@ -15,6 +15,22 @@ public struct SourceClick: Equatable, Sendable {
     /// pages from display lists or a corresponding complete live PDF).
     public var sourceFile: String?
     public var sourceLine: Int?
+    public var fromSyncTeX = false
+    public var rejected = false
+    public struct Row: Equatable, Sendable {
+        public var text: String
+        public var file: String?
+        public var line: Int?
+        public init(text: String, file: String? = nil, line: Int? = nil) {
+            self.text = text
+            self.file = file
+            self.line = line
+        }
+    }
+    public var above: [Row] = []
+    public var below: [Row] = []
+    public var pageCount: Int?
+
     /// Nearby text for distinguishing repeated words. Never included in the event log.
     public var before = ""
     public var after = ""
@@ -38,6 +54,7 @@ public struct VellumSelection: Equatable, Sendable {
 public final class VellumView: NSView {
     // MARK: Public state and callbacks
 
+    public var onDisplay: ((SourcePage, Int) -> Void)?
     public var onSourceClick: ((SourceClick) -> Void)?
     public var onSelection: ((VellumSelection?) -> Void)?
     /// The last line of the selection in this view's coordinates (top-left origin), nil when none is visible.
@@ -178,10 +195,11 @@ public final class VellumView: NSView {
     /// Shows the PDF at `url`. Pages whose content didn't change keep their images untouched.
     /// `keepPosition` false scrolls to the top and fits the width again.
     public func load(url: URL, keepPosition: Bool = true, origin: PageOrigin = .built(0),
-                     glyphPages: [Int: SourcePage] = [:], completion: (() -> Void)? = nil) {
+                     glyphPages: [Int: SourcePage] = [:], index: (@Sendable () -> SyncTeXIndex?)? = nil,
+                     completion: (() -> Void)? = nil) {
         modelQueue.async { [weak self] in
             guard let data = try? Data(contentsOf: url),
-                  let doc = VellumDocument(data: data, origin: origin, glyphPages: glyphPages) else { return }
+                  let doc = VellumDocument(data: data, origin: origin, glyphPages: glyphPages, index: index?()) else { return }
             self?.modelLoad(doc, keepPosition: keepPosition, completion: completion)
         }
     }
@@ -222,12 +240,13 @@ public final class VellumView: NSView {
     /// on-screen size off the main thread, then swapped in. Added or removed pages wait for the
     /// complete PDF.
     public func apply(page: Int, data: Data, pdfPage: Int? = nil, generation: Int = 0,
+                      sheet: SyncTeXIndex.Sheet? = nil,
                       completion: ((Bool) -> Void)? = nil) {
         let number = pdfPage ?? page
         applyLive(page: page, completion: completion) { _ in
             guard let provider = CGDataProvider(data: data as CFData), let pdf = CGPDFDocument(provider),
                   number >= 1, pdf.numberOfPages >= number else { return nil }
-            return SourcePage(document: pdf, number: number, origin: .live(generation))
+            return SourcePage(document: pdf, number: number, origin: .live(generation), sheet: sheet)
         }
     }
 
@@ -284,8 +303,8 @@ public final class VellumView: NSView {
             // have moved in the source (a line inserted above) or its links changed: the new
             // page replaces the old one without a render (images are keyed by fingerprint).
             if source.fingerprint != 0, old.fingerprint == source.fingerprint {
-                if old.origin == source.origin, old.anchors == source.anchors, old.list?.lines == source.list?.lines, old.list?.linkOps == source.list?.linkOps,
-                   old.list?.fonts.files == source.list?.fonts.files {
+                // Equal ink says nothing about a new page's source positions.
+                if old === source {
                     DispatchQueue.main.async { completion?(false) }
                     return
                 }

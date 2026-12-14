@@ -58,11 +58,18 @@ final class LiveComparisonTests: XCTestCase {
         m.comparison.toggle()
         try waitUntil { m.comparison.active && m.live.fullPDF != normalPDF && m.live.state == .live }
         let view = VellumView(frame: CGRect(x: 0, y: 0, width: 640, height: 900))
+        let initial = try XCTUnwrap(m.displayedPDF)
+        let initialIndex = try XCTUnwrap(initial.liveIndex)
+        m.live.reload(aux: m.compiler.buildDirectory)
+        try waitUntil { m.displayedPDF != initial && m.live.state == .live }
         let shown = try XCTUnwrap(m.displayedPDF)
-        view.load(url: shown.url, origin: shown.origin)
+        XCTAssertNotNil(shown.liveIndex?.sheets[1])
+        let first = try XCTUnwrap(VellumDocument(data: Data(contentsOf: initial.url), origin: initial.origin, index: initialIndex))
+        XCTAssertTrue(first.pages[0].text.glyphs.contains { $0.source != nil })
+        view.load(url: shown.url, origin: shown.origin, index: { shown.liveIndex })
         try waitUntil { view.document != nil }
 
-        func edit(_ old: String, _ replacement: String, _ expected: String, reload: Bool = false) throws {
+        func edit(_ old: String, _ replacement: String, _ expected: String, reload: Bool = false, pdf: Bool = false) throws {
             let previous = view.document?.pages.first?.fingerprint
             let serial = m.live.pageUpdate?.serial
             let range = (buffer.text as NSString).range(of: old)
@@ -86,6 +93,19 @@ final class LiveComparisonTests: XCTestCase {
             XCTAssertNotEqual(previous, page.fingerprint)
             XCTAssertEqual(page.origin, .live(update.generation))
             XCTAssertTrue(page.text.string.contains(expected), page.text.string)
+            if pdf {
+                XCTAssertNil(page.list)
+                XCTAssertTrue(page.hasSheet)
+                let check = PageMapCheck(page, root: root, main: file, buffers: [file: buffer.text])
+                XCTAssertGreaterThan(check.matched, 0)
+                let glyph = try XCTUnwrap(page.text.glyphs.first { $0.text == "O" })
+                let click = page.sourceClick(page: 0, at: CGPoint(x: glyph.rect.midX, y: glyph.rect.midY))
+                XCTAssertTrue(click.fromSyncTeX)
+                let hint = try XCTUnwrap(SyncTeX.sourceHint(click, main: file, pdf: shown.url))
+                XCTAssertEqual(hint.0, file.standardizedFileURL)
+                XCTAssertEqual(click.sourceLine, 4)
+                return
+            }
             let list = try XCTUnwrap(page.list)
             XCTAssertTrue(list.ops.contains {
                 if case .glyphs(let run) = $0 { return run.colour == 0x1462D6FF }
@@ -100,10 +120,16 @@ final class LiveComparisonTests: XCTestCase {
         try edit("obsolete ", "", "Original")
         XCTAssertFalse(view.document?.pages.first?.text.string.contains("obsolete") ?? true)
         XCTAssertTrue(m.comparison.removals.values.contains { $0.text.contains("obsolete") })
+        // The empty late node makes this page a PDF inside a list session.
+        try edit("here.", "here again.\\latelua{}", "again", pdf: true)
+        try edit("here again.\\latelua{}", "here.", "here")
         try edit("7", "9", "9")
         try edit("here.", "here.\n\nFresh paragraph.", "Fresh")
         XCTAssertNil(m.comparison.displayedBuild)
 
+        // A PDF finisher can take long enough for an intervening complete
+        // live PDF to have replaced the one from the initial reload.
+        let lastGood = try XCTUnwrap(m.displayedPDF)
         // Exercise the real live error event. A nested sandbox is unavailable
         // in some test environments, so intercept the latexmk invocation.
         m.comparison.typeset = { _, _, main, _, buffers in
@@ -117,13 +143,16 @@ final class LiveComparisonTests: XCTestCase {
         try waitUntil { m.comparison.failed }
         XCTAssertEqual(m.comparison.status, "Test comparison diagnostic")
         XCTAssertFalse(m.live.isRunning)
-        XCTAssertEqual(m.displayedPDF, shown)
+        XCTAssertEqual(m.displayedPDF, lastGood)
 
         // The next correction reopens Sprig on the latest marked buffer.
         let broken = (buffer.text as NSString).range(of: "\\compareonly", options: .backwards)
         buffer.storage.replaceCharacters(in: broken, with: "Corrected")
-        try waitUntil { m.live.isRunning && m.displayedPDF != shown && !m.comparison.failed }
-        let recovered = try XCTUnwrap(m.live.fullPDF.flatMap(VellumDocument.init(url:)))
+        try waitUntil { m.live.isRunning && m.displayedPDF != lastGood && !m.comparison.failed }
+        let current = try XCTUnwrap(m.displayedPDF)
+        let recovered = try XCTUnwrap(VellumDocument(data: Data(contentsOf: current.url), origin: current.origin,
+                                                     index: current.liveIndex))
+        XCTAssertTrue(recovered.pages.first?.hasSheet == true)
         XCTAssertTrue(recovered.pages.first?.text.string.contains("Corrected") == true)
     }
 }

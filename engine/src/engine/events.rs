@@ -193,6 +193,9 @@ impl Engine {
             ("dl", v.str("dl").unwrap_or("").into()),
             ("gen", generation.into()),
             ("fonts", fonts),
+            // A finisher can delay the event that would have announced a
+            // changed table. Identify this list's exact table even then.
+            ("font_table", v.str("fonts").unwrap_or("").into()),
             ("ms", ((ms * 10.0).round() / 10.0).into()),
         ];
         if let Some(why) = v.str("fallback") {
@@ -239,6 +242,7 @@ impl Engine {
             ("page", page.into()),
             ("pdf", path.as_str().into()),
             ("pdf_page", pdf_page.into()),
+            ("synctex", v.get("synctex").cloned().unwrap_or(Value::Null)),
             ("ms", ((ms * 10.0).round() / 10.0).into()),
             ("gen", generation.into()),
         ];
@@ -251,7 +255,12 @@ impl Engine {
         if let Some(f) = full {
             fields.push(("full_pdf", f.into()));
         }
-        if !self.dl_waiting.contains_key(&(generation, page)) && self.repeat(page, &path, &Value::Null) {
+        // An edit can move the source without changing a pixel. PDF bytes
+        // alone cannot establish that its corresponding sheet is unchanged.
+        if v.str("synctex").is_none()
+            && !self.dl_waiting.contains_key(&(generation, page))
+            && self.repeat(page, &path, &Value::Null)
+        {
             out.push(self.unchanged_event(page, generation, ms));
             return;
         }
@@ -315,6 +324,7 @@ impl Engine {
         self.check_references(v, out);
         out.push(obj(vec![
             ("done", generation.into()),
+            ("synctex", v.get("synctex").cloned().unwrap_or(Value::Null)),
             ("pdf", pdf.into()),
             ("pages", v.int("pages").unwrap_or(0).into()),
             ("ms", ((ms * 10.0).round() / 10.0).into()),

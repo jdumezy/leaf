@@ -60,10 +60,10 @@ in the caller's group (for a supervisor such as `scripts/guard.py`).
 ```
 → {"open":"/p/paper","main":"main.tex","aux":"/p/paper/build"}
 ← {"opened":"/p/paper/main.tex","live":"/var/folders/…/sprig/main-4242"}
-← {"done":0,"pdf":"…/w/4250-main.pdf","pages":7,"ms":0}
+← {"done":0,"pdf":"…/w/4250-main.pdf","synctex":"…/pages/g0-4250.synctex","pages":7,"ms":0}
 → {"visible":[3,3]}
 → {"edit":"/p/paper/main.tex","range":[10234,0],"text":"x"}
-← {"page":3,"pdf":"…/pages/g1-p3-4301.page.pdf","pdf_page":1,"links":[{"rect":[133.8,520.1,140.2,530.4],"name":"cite.key"}],"ms":88.6,"gen":1}
+← {"page":3,"pdf":"…/pages/g1-p3-4301.page.pdf","synctex":"…/pages/g1-p3-4301.pdf.synctex","pdf_page":1,"links":[{"rect":[133.8,520.1,140.2,530.4],"name":"cite.key"}],"ms":88.6,"gen":1}
 ```
 
 ### Requests
@@ -102,16 +102,28 @@ Options of `open` (all optional):
 
 | Event | Meaning |
 |---|---|
+| `{"reloaded": true}` | The old run has stopped. Reset generation tracking before processing events for the replacement. |
 | `{"opened": main, "live": dir}` | The engine started. |
-| `{"page": n, "pdf": path, "pdf_page": k, "links": [...], "ms": t, "gen": g}` | Page `n` of generation `g`: page `k` of `path` (a one-page PDF, `k` = 1). `links` are its internal links, `{"rect": [x0,y0,x1,y1], "page": p, "x": x, "y": y}` or `{"rect": [...], "name": dest}` for a destination to look up in the complete PDF; the PDF's own link annotations keep their look but have no action. `ms`: time since the edit was applied. Files of older generations are deleted. |
-| `{"page": n, "dl": path, "fonts": path, "gen": g, "ms": t}` | With `page_format: "dl"`: the display list of page `n` ([format](page-display-list-v1.md)). `fonts` is the font table when it changed since the last event, else `null`. A page a display list can't express comes as a `pdf` event instead. |
+| `{"page": n, "pdf": path, "synctex": map, "pdf_page": k, "links": [...], "ms": t, "gen": g}` | Page `n` of generation `g`: page `k` of `path` (a one-page PDF, `k` = 1). `links` are its internal links, `{"rect": [x0,y0,x1,y1], "page": p, "x": x, "y": y}` or `{"rect": [...], "name": dest}` for a destination to look up in the complete PDF. The PDF's own link annotations keep their look but have no action. `ms`: time since the edit was applied. Files of older generations are deleted. |
+| `{"page": n, "dl": path, "fonts": path, "font_table": table, "gen": g, "ms": t}` | With `page_format: "dl"`: the display list of page `n` ([format](page-display-list-v1.md)). `fonts` is the font table when it changed since the last event, else `null`. A page a display list can't express comes as a `pdf` event instead. |
 | `{"unchanged": n, "gen": g, "ms": t}` | Page `n` is identical to the version sent last. |
-| `{"done": g, "pdf": path, "pages": n, "ms": t}` | Generation `g` typeset the whole document; `path` is a complete PDF. |
+| `{"done": g, "pdf": path, "synctex": map, "pages": n, "ms": t}` | Generation `g` typeset the whole document. The file at `path` is a complete PDF. |
 | `{"error": msg, "file": f, "line": l, "page": p, "gen": g}` | A TeX error in the current generation (TeX goes on, as in nonstopmode). |
 | `{"fallback": reason}` | The live preview cannot be used for this document (shell escape, no first page, watchdog); everything is stopped. |
 | `{"note": text}` | Informational. |
 | `{"stats": {...}}` | Reply to `stats`. |
 | `resume`, `snapshot`, `head`, `shipped`, `warning`, `noop`, `coalesced`, `refreshed`, `references_stale`, ... | Debugging events, only with `"verbose": true`. |
+
+Read a page event's files together before the engine discards older generations.
+The `synctex` file is the uncompressed stream from the process that wrote that PDF.
+Use the original sheet number `n` even when the extracted page is page one.
+A page finisher can write the postamble just before the last sheet's closing record, so only accept that open sheet for the requested page.
+Each list identifies its own `font_table` even when the incremental `fonts` field is null.
+A delayed PDF fallback can otherwise arrive after a newer font table.
+
+The first shipout moves the open SyncTeX file to a private path before forking.
+LuaTeX can report a failed rename of the original `.synctex(busy)` in `terminal.txt` at shutdown.
+The client reads the private file named by the event and checks its postamble and sheet numbers.
 
 Environment switches (for experiments; the defaults are what Leaf uses): `SPRIG_GC=normal` keeps Lua's
 default garbage collector in the runner, `SPRIG_GC_LIMIT_MB` (512) is the heap growth after which a
@@ -240,6 +252,19 @@ Run every TeX run and benchmark under `scripts/guard.py` (from the repository ro
   `bench/refresh_check.py` checks the reference refresh end to end; `bench/memprobe.py` measures the
   memory snapshots hold.
 
+### Navigation sweeps.
+
+Use disposable Git projects with a committed base, an edited working tree and an ordinary build with SyncTeX.
+The jobs manifest has the same fields as the one produced by `scripts/sync-pages.py`.
+Keep any relative dependencies available beside both the project and its staged copy.
+Run `NavigationSweepTests/testPrepareMarkedInputs` with `LEAF_SYNC_PREPARE` set to the absolute manifest path.
+Run `scripts/sync-states.py` with that manifest, a new scratch directory and `--pdftex ROOT` for each pdfLaTeX project.
+It captures the initial run, edited pages, full document, reload, handover, forced PDF fallback and latexmk output with and without Compare.
+Run `NavigationSweepTests/testNavigation` with `LEAF_NAVIGATION_CHECK` pointing to the resulting `states.json` and `LEAF_SYNC_REPORT` to an existing report directory.
+The first line reports literal hits, unresolved requests and exact unique phrases in each direction.
+The second line counts map checks and estimated targets.
+Generated output can have a source location without a literal hit.
+
 ## Measurements
 
 TeX Live 2026 (LuaHBTeX 1.24), Apple M5 Pro, macOS 27; `sprig bench --visible --reps 10`, median /
@@ -271,5 +296,6 @@ plus 5–15 MB per page snapshot.
 * For pdfLaTeX projects the preview is LuaLaTeX's: line breaks can differ from the final output.
 * Files that Lua code opens with `io.open` bypass the read callbacks, so unsaved edits to them are
   not seen. Edits in the preamble resume from the start snapshot (about a first run's time).
-* The live runs write no SyncTeX file; display-list pages carry each line's source position.
+* Display lists carry glyph positions and source tags.
+  Runners and page finishers keep separate SyncTeX streams alongside their PDFs.
 * Not verified: `\includeonly`, documents of several hundred pages.

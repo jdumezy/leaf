@@ -273,7 +273,9 @@ fn serve() {
                     match Engine::start(cfg, tx.clone()) {
                         Ok(n) => {
                             *e = n;
-                            e.set_visible(visible)
+                            let mut events = e.set_visible(visible);
+                            events.insert(0, obj(vec![("reloaded", true.into())]));
+                            events
                         }
                         Err(err) => vec![obj(vec![("fallback", err.into())])],
                     }

@@ -149,7 +149,7 @@ final class ForwardResolver {
         var hyphenated: Int?
         for (page, original) in pages.enumerated() {
             let source = original.forwardPage
-            let files = source.list?.fonts.files ?? []
+            let files = source.mapRejected ? [] : source.sourceFiles
             let ids = Set(files.indices.filter {
                 URL(fileURLWithPath: files[$0], relativeTo: base).standardizedFileURL.path == path
             })

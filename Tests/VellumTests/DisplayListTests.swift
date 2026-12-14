@@ -76,6 +76,36 @@ final class DisplayListTests: XCTestCase {
         XCTAssertNil(next.pages[0].sourceClick(page: 0, at: point).sourceLine)
     }
 
+    func testFinisherUsesOriginalSheetAndMarkedFile() throws {
+        let root = URL(fileURLWithPath: "/paper with spaces")
+        let main = root.appendingPathComponent("main.tex")
+        let stage = URL(fileURLWithPath: "/marked copy")
+        let data = Data("""
+        SyncTeX Version:1
+        Input:1:/marked copy/chap/body.tex
+        {1
+        x1,7:6578176,6578176
+        }1
+        {9
+        x1,179:6578176,6578176
+        Postamble:
+        Count:2
+        Post scriptum:
+        """.utf8)
+        XCTAssertNil(SyncTeXIndex(data, main: main))
+        XCTAssertNil(SyncTeXIndex(data, main: main, cutPage: 1))
+        let index = try XCTUnwrap(SyncTeXIndex(data, main: main, root: root, stage: stage, cutPage: 9))
+        let bytes = Fixtures.makePDF(pages: [[("here", CGPoint(x: 80, y: 692))]])
+        let pdf = try XCTUnwrap(VellumDocument(data: bytes)?.pdf)
+        let page = try XCTUnwrap(SourcePage(document: pdf, number: 1, origin: .live(1), sheet: index.sheets[9]))
+        let click = try XCTUnwrap(page.selectionStart(page: 8, range: 0..<1))
+        XCTAssertEqual(click.sourceFile, "/paper with spaces/chap/body.tex")
+        XCTAssertEqual(click.sourceLine, 179)
+        XCTAssertTrue(click.fromSyncTeX)
+        XCTAssertTrue(page.beginCheck())
+        XCTAssertFalse(page.beginCheck())
+    }
+
     func testEncodingRoundTrip() throws {
         let fonts = FontTable(fonts: [
             FontTable.Font(id: 3, format: .openType, faceIndex: 1, size: 9.96, path: "/x/lmroman10-regular.otf"),

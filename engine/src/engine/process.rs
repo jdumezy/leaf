@@ -66,9 +66,9 @@ impl Engine {
         let term2 = term.try_clone().map_err(|e| e.to_string())?;
         let nproc = (sys::user_process_count() + self.cfg.max_procs + 8) as u64;
         let mut cmd = Command::new(&self.cfg.lualatex);
+        // An uncompressed sidecar can be cloned at a snapshot just like the PDF.
+        cmd.arg("--synctex=-1");
         if self.cfg.display_lists {
-            // SyncTeX records (file, line) in the nodes; the script turns off its file.
-            cmd.arg("--synctex=-1");
             cmd.env("SPRIG_PAGE_FORMAT", "dl");
             if self.cfg.dl_check {
                 cmd.env("SPRIG_DL_CHECK", "1");
