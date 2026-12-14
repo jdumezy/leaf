@@ -72,9 +72,9 @@ extension ProjectModel {
                 self.show(pdf, in: document)
             }
         }
-        live.onFallback = { [weak self, weak document] in
+        live.onFallback = { [weak self, weak document] outstandingEdit in
             guard let self, self.document === document else { return }
-            self.previewStopped()
+            self.previewStopped(outstandingEdit: outstandingEdit)
         }
         live.onError = { [weak comparison] file, line in comparison?.liveError(file: file, line: line) }
         live.onFullPDF = { [weak self, weak document] in

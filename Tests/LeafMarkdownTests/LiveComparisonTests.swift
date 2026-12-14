@@ -5,15 +5,19 @@ import XCTest
 
 @MainActor
 final class LiveComparisonTests: XCTestCase {
-    private func waitUntil(_ condition: () -> Bool) throws {
-        let deadline = Date().addingTimeInterval(60)
+    private let registry = ProjectRegistry()
+    private var snapshots = Set<Int>()
+    private var shipped = Set<Int>()
+
+    private func waitUntil(line: UInt = #line, _ condition: () -> Bool) throws {
+        let deadline = Date().addingTimeInterval(30)
         while !condition() && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.001))
         }
-        guard condition() else { throw ComparisonError("Timed out waiting for preview") }
+        guard condition() else { throw ComparisonError("Timed out waiting for preview at line \(line)") }
     }
 
-    func testMarkedEditsReachVellumAndErrorsTakeComparisonRoute() throws {
+    private func project() throws -> ProjectModel {
         let engine = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("engine")
         let helper = engine.appendingPathComponent("target/release/sprig")
@@ -25,7 +29,7 @@ final class LiveComparisonTests: XCTestCase {
         let root = fm.temporaryDirectory.appendingPathComponent("Live Compare " + UUID().uuidString, isDirectory: true)
             .resolvingSymlinksInPath()
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
+        addTeardownBlock { try? fm.removeItem(at: root) }
         let file = root.appendingPathComponent("main.tex")
         let source = #"""
         \documentclass{article}
@@ -43,20 +47,137 @@ final class LiveComparisonTests: XCTestCase {
                      ["-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "base"]] {
             XCTAssertEqual(GitService.git(args, in: root).status, 0)
         }
-        let registry = ProjectRegistry()
+
         let m = registry.model(for: root)
-        defer { m.closeProject() }
         m.live.helper = helper
         m.live.script = engine.appendingPathComponent("lua/sprig.lua")
-        let buffer = try XCTUnwrap(m.currentBuffer)
+        m.live.trace = { [weak self] event in
+            if event["opened"] != nil || event["reloaded"] != nil {
+                self?.snapshots.removeAll()
+                self?.shipped.removeAll()
+            }
+            guard let generation = event["gen"] as? Int else { return }
+            if event["snapshot"] != nil, event["page"] as? Int == 1 { self?.snapshots.insert(generation) }
+            if event["shipped"] as? Int == 1, event["fin"] as? Bool == true { self?.shipped.insert(generation) }
+        }
         try waitUntil { !m.compiler.isRunning }
         XCTAssertEqual(m.compiler.state, .succeeded)
         m.live.setVisible([1])
         registry.bringForward(m)
         try waitUntil { m.live.fullPDF != nil }
+        return m
+    }
+
+    private func compare(_ m: ProjectModel) throws {
         let normalPDF = m.live.fullPDF
         m.comparison.toggle()
         try waitUntil { m.comparison.active && m.live.fullPDF != normalPDF && m.live.state == .live }
+    }
+
+    // Let Sprig learn the end of page one before requesting a PDF. With
+    // only that page visible the runner parks there, so the complete PDF
+    // cannot win the race with its finisher and clear the list cache.
+    private func waitForSnapshot(_ live: Sprig) throws {
+        let generation = try XCTUnwrap(live.pageUpdate?.generation)
+        try waitUntil { snapshots.contains(generation) }
+    }
+
+    func testStalledEditBuildsLatestComparison() throws {
+        let m = try project()
+        defer { m.closeProject() }
+        let helper = m.root.appendingPathComponent("silent-helper")
+        // Acknowledge the edit but never produce its page or a complete PDF.
+        let script = #"""
+        #!/bin/sh
+        read -r open
+        echo '{"opened":true}'
+        read -r visible
+        read -r edit
+        echo '{"edited":1,"gen":2}'
+        cat >/dev/null
+        """#
+        try script.write(to: helper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        m.live.helper = helper
+        m.live.editTimeout = 1
+        let pdf = try XCTUnwrap(m.compiler.pdfURL)
+        m.comparison.typeset = { _, _, main, _, buffers in
+            XCTAssertTrue(buffers[main]?.contains("\\LeafAdd{Latest}") == true)
+            return pdf
+        }
+        m.comparison.toggle()
+        try waitUntil { m.comparison.active && m.live.state == .live }
+        let buffer = try XCTUnwrap(m.currentBuffer)
+        buffer.storage.replaceCharacters(in: (buffer.text as NSString).range(of: "Original"), with: "Latest")
+        try waitUntil { m.comparison.displayedBuild != nil }
+        guard case .fallback(let reason) = m.live.state else { return XCTFail("Expected a stalled preview") }
+        XCTAssertTrue(reason.contains("no preview for edit"))
+    }
+
+    func testRapidEditsAcrossReloadAndFinishers() throws {
+        let m = try project()
+        defer { m.closeProject() }
+        let buffer = try XCTUnwrap(m.currentBuffer)
+        var current = "here."
+        func replace(_ replacement: String) throws {
+            let range = (buffer.text as NSString).range(of: current)
+            guard range.location != NSNotFound else { throw ComparisonError("Missing \(current)") }
+            buffer.storage.replaceCharacters(in: range, with: replacement)
+            current = replacement
+        }
+        for mode in ["Normal", "Compare"] {
+            if mode == "Compare" { try compare(m) }
+            let previous = m.live.fullPDF
+            m.live.reload(aux: m.compiler.buildDirectory)
+            for i in 0..<12 {
+                try replace("draft \(i).\n\nAdded paragraph.")
+                try replace("draft \(i).")
+            }
+            try replace("\(mode) ready.")
+            try waitUntil { m.live.fullPDF != previous }
+            let full = try VellumDocument(data: Data(contentsOf: XCTUnwrap(m.live.fullPDF)))
+            XCTAssertTrue(full?.pages.first?.text.string.contains("ready") == true)
+
+            for i in 0..<4 {
+                let text = "\(mode) text.\n\nFresh paragraph \(i)."
+                for next in [text, text + " Extra.\\latelua{}", text] {
+                    if next != text { try waitForSnapshot(m.live) }
+                    let serial = m.live.pageUpdate?.serial
+                    try replace(next)
+                    try waitUntil { m.live.pageUpdate.map { $0.serial != serial && $0.page == 1 } ?? false }
+                    let update = try XCTUnwrap(m.live.pageUpdate)
+                    switch update.content {
+                    case .displayList(let page):
+                        XCTAssertEqual(next, text)
+                        XCTAssertTrue(page.text.string.contains("Fresh"))
+                        XCTAssertTrue(page.text.string.contains(String(i)))
+                        XCTAssertFalse(page.text.string.contains("Extra"))
+                    case .pdf:
+                        XCTAssertNotEqual(next, text)
+                    }
+                }
+            }
+            // Supersede a PDF as soon as the runner announces its finisher.
+            try waitForSnapshot(m.live)
+            let before = try XCTUnwrap(m.live.pageUpdate?.generation)
+            try replace("Interrupted.\\latelua{}")
+            try waitUntil { shipped.contains { $0 > before } }
+            try replace("Latest paragraph.")
+            try waitUntil {
+                guard case .displayList(let page) = m.live.pageUpdate?.content else { return false }
+                return page.text.string.contains("Latest")
+            }
+            XCTAssertEqual(m.live.state, .live)
+        }
+    }
+
+    func testMarkedEditsReachVellumAndErrorsTakeComparisonRoute() throws {
+        let m = try project()
+        defer { m.closeProject() }
+        let root = m.root
+        let buffer = try XCTUnwrap(m.currentBuffer)
+        let file = buffer.url
+        try compare(m)
         let view = VellumView(frame: CGRect(x: 0, y: 0, width: 640, height: 900))
         let initial = try XCTUnwrap(m.displayedPDF)
         let initialIndex = try XCTUnwrap(initial.liveIndex)
@@ -69,7 +190,8 @@ final class LiveComparisonTests: XCTestCase {
         view.load(url: shown.url, origin: shown.origin, index: { shown.liveIndex })
         try waitUntil { view.document != nil }
 
-        func edit(_ old: String, _ replacement: String, _ expected: String, reload: Bool = false, pdf: Bool = false) throws {
+        func edit(_ old: String, _ replacement: String, _ expected: String,
+                  reload: Bool = false, pdf: Bool = false, line: UInt = #line) throws {
             let previous = view.document?.pages.first?.fingerprint
             let serial = m.live.pageUpdate?.serial
             let range = (buffer.text as NSString).range(of: old)
@@ -81,7 +203,7 @@ final class LiveComparisonTests: XCTestCase {
             } else {
                 buffer.storage.replaceCharacters(in: range, with: replacement)
             }
-            try waitUntil { m.live.pageUpdate.map { $0.serial != serial && $0.page == 1 } ?? false }
+            try waitUntil(line: line) { m.live.pageUpdate.map { $0.serial != serial && $0.page == 1 } ?? false }
             let update = try XCTUnwrap(m.live.pageUpdate)
             view.setRemovals(m.comparison.removals, label: m.comparison.label)
             var applied: Bool?
@@ -121,6 +243,7 @@ final class LiveComparisonTests: XCTestCase {
         XCTAssertFalse(view.document?.pages.first?.text.string.contains("obsolete") ?? true)
         XCTAssertTrue(m.comparison.removals.values.contains { $0.text.contains("obsolete") })
         // The empty late node makes this page a PDF inside a list session.
+        try waitForSnapshot(m.live)
         try edit("here.", "here again.\\latelua{}", "again", pdf: true)
         try edit("here again.\\latelua{}", "here.", "here")
         try edit("7", "9", "9")

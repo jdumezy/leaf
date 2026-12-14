@@ -257,14 +257,16 @@ impl Engine {
         }
         // An edit can move the source without changing a pixel. PDF bytes
         // alone cannot establish that its corresponding sheet is unchanged.
-        if v.str("synctex").is_none()
-            && !self.dl_waiting.contains_key(&(generation, page))
-            && self.repeat(page, &path, &Value::Null)
-        {
+        let list = self.dl_waiting.remove(&(generation, page));
+        if v.str("synctex").is_some() || list.is_some() {
+            // This payload replaces any earlier display list. A new edit can
+            // supersede this runner before on_done clears the whole cache.
+            self.sent.remove(&page);
+        } else if self.repeat(page, &path, &Value::Null) {
             out.push(self.unchanged_event(page, generation, ms));
             return;
         }
-        if let Some(Value::Obj(mut dl)) = self.dl_waiting.remove(&(generation, page)) {
+        if let Some(Value::Obj(mut dl)) = list {
             // A display list that needs (or is checked against) this PDF.
             if dl.iter().any(|(k, _)| k == "dl_fallback") {
                 dl.push(("pdf_fallback".to_string(), path.as_str().into()));
@@ -450,5 +452,39 @@ impl Engine {
         }
         self.fonts_sent = Some((path.to_string(), bytes));
         path.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Config;
+
+    #[test]
+    fn restoring_a_list_after_a_mapped_pdf_is_not_a_repeat() {
+        let dir = std::env::temp_dir().join(format!("sprig-repeat-{}", sys::pid()));
+        fs::create_dir(&dir).unwrap();
+        let mut cfg = Config::new(dir.join("main.tex"), dir.clone(), dir.join("sprig.lua"));
+        cfg.single_pages = false;
+        let mut engine = Engine::new(cfg, std::sync::mpsc::channel().0);
+        let path = dir.join("page.dl");
+        let list = obj(vec![("page", 1.into()), ("dl", path.to_str().unwrap().into())]);
+        let pdf = obj(vec![
+            ("page", 1.into()),
+            ("pdf", "page.pdf".into()),
+            ("synctex", "map".into()),
+        ]);
+        let mut events = Vec::new();
+        fs::write(&path, b"list").unwrap();
+        engine.on_display_list(&list, 4, &mut events);
+        // A new edit supersedes the finisher's runner before its done event.
+        engine.on_page_pdf(&pdf, 5, &mut events);
+        engine.on_display_list(&list, 6, &mut events);
+        engine.on_display_list(&list, 7, &mut events);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(events[0].get("dl").is_some());
+        assert!(events[1].get("pdf").is_some());
+        assert!(events[2].get("dl").is_some());
+        assert_eq!(events[3].int("unchanged"), Some(1));
     }
 }

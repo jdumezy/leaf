@@ -120,10 +120,10 @@ extension ProjectModel {
 
     /// Handover can interrupt an edit after autosave, or even before the
     /// previous helper exits and this window's launch retry can run.
-    func previewStopped() {
+    func previewStopped(outstandingEdit: Bool = false) {
         if comparison.active {
             comparison.fallback(after: 0.6)
-        } else if idleCompileWork != nil {
+        } else if outstandingEdit || idleCompileWork != nil {
             idleCompileWork?.cancel()
             idleCompileWork = nil
             compiler.run(clean: false, automatic: true)

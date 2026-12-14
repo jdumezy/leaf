@@ -114,6 +114,12 @@ Options of `open` (all optional):
 | `{"stats": {...}}` | Reply to `stats`. |
 | `resume`, `snapshot`, `head`, `shipped`, `warning`, `noop`, `coalesced`, `refreshed`, `references_stale`, ... | Debugging events, only with `"verbose": true`. |
 
+An edit may include an integer `edit_id`.
+Sprig acknowledges the last edit in each batch with `{"edited": id, "gen": g}` before sending output for that batch.
+An edit that leaves TeX's input unchanged reuses the current generation.
+Leaf waits up to ten seconds after the latest edit for a usable page or complete PDF from that generation or a later one, including an idle continuation.
+If the helper stops responding, Leaf logs the stall and requests a build for the current preview mode.
+
 Read a page event's files together before the engine discards older generations.
 The `synctex` file is the uncompressed stream from the process that wrote that PDF.
 Use the original sheet number `n` even when the extracted page is page one.

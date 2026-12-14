@@ -124,7 +124,12 @@ fn apply_edit(e: &mut Engine, v: &Value) {
 /// Edits that queued up behind the one just applied (the engine was busy) join the same
 /// resume, applied in order. Engine events keep their place in the queue; any other
 /// request ends the run. Returns how many edits were applied.
-fn apply_queued_edits(e: &mut Engine, rx: &mpsc::Receiver<Msg>, queue: &mut VecDeque<Msg>) -> usize {
+fn apply_queued_edits(
+    e: &mut Engine,
+    rx: &mpsc::Receiver<Msg>,
+    queue: &mut VecDeque<Msg>,
+    edit_id: &mut Option<i64>,
+) -> usize {
     while let Ok(m) = rx.try_recv() {
         queue.push_back(m);
     }
@@ -135,6 +140,7 @@ fn apply_queued_edits(e: &mut Engine, rx: &mpsc::Receiver<Msg>, queue: &mut VecD
             Msg::Input(line) => match json::parse(line) {
                 Ok(next) if next.str("edit").is_some() => {
                     apply_edit(e, &next);
+                    *edit_id = next.int("edit_id");
                     queue.remove(i);
                     joined += 1;
                 }
@@ -247,8 +253,14 @@ fn serve() {
                 };
                 let out = if v.str("edit").is_some() {
                     apply_edit(e, &v);
-                    let joined = 1 + apply_queued_edits(e, &rx, &mut queue);
+                    let mut edit_id = v.int("edit_id");
+                    let joined = 1 + apply_queued_edits(e, &rx, &mut queue, &mut edit_id);
                     let mut out = e.flush_edits();
+                    // Report the actual generation before any of its output. A batch
+                    // can reuse a generation (no-op), advance it, or restart the root.
+                    if let Some(id) = edit_id {
+                        print_event(&obj(vec![("edited", id.into()), ("gen", e.generation.into())]));
+                    }
                     if joined > 1 && e.cfg.verbose {
                         out.insert(0, obj(vec![("coalesced", joined.into())]));
                     }

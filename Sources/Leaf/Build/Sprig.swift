@@ -31,7 +31,7 @@ final class Sprig {
     /// Display lists instead of page PDFs (off: `defaults write <bundle id> SprigDisplayLists -bool NO`).
     static var displayLists: Bool { UserDefaults.standard.object(forKey: "SprigDisplayLists") as? Bool ?? true }
 
-    var onFallback: (() -> Void)?
+    var onFallback: ((_ outstandingEdit: Bool) -> Void)?
     var onError: ((String, Int) -> Void)?
     private(set) var state: State = .off
     private(set) var pageUpdate: PageUpdate?
@@ -61,6 +61,11 @@ final class Sprig {
     private var stopping = false
     private var unexpectedExits = 0
     private var startTimeout: DispatchWorkItem?
+    @ObservationIgnored var editTimeout: TimeInterval = 10
+    @ObservationIgnored private var editID = 0
+    @ObservationIgnored private var editWatch: DispatchWorkItem?
+    @ObservationIgnored private var expectedGeneration: Int?
+    @ObservationIgnored private var deliveredGeneration = -1
     /// Pages on screen (1-based); nil: unknown.
     private var visiblePages: [Int]?
     private let copies: URL
@@ -68,7 +73,11 @@ final class Sprig {
     // Keep partial lines, font tables and queued UI events scoped to one launch.
     private final class Session: @unchecked Sendable {
         let main: URL
-        init(main: URL) { self.main = main }
+        let trace: (([String: Any]) -> Void)?
+        init(main: URL, trace: (([String: Any]) -> Void)?) {
+            self.main = main
+            self.trace = trace
+        }
         var lineBuffer = Data()
         var fontPath: String?
         var fontTable: FontTable?
@@ -120,6 +129,8 @@ final class Sprig {
 
     @ObservationIgnored var helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sprig")
     @ObservationIgnored var script = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/sprig.lua")
+    /// Opt in before launch to observe verbose helper events on the main queue.
+    @ObservationIgnored var trace: (([String: Any]) -> Void)?
 
     var isRunning: Bool { state == .starting || state == .live }
 
@@ -182,7 +193,7 @@ final class Sprig {
         p.standardInput = stdin
         p.standardOutput = stdout
         p.standardError = FileHandle.nullDevice
-        let session = Session(main: main)
+        let session = Session(main: main, trace: trace)
         self.session = session
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -203,6 +214,7 @@ final class Sprig {
         stopping = false
         lastEditAt = nil
         newestGeneration = -1
+        deliveredGeneration = -1
         pendingPages.removeAll()
         reloadsPending = 0
         completedGeneration = -1
@@ -219,6 +231,7 @@ final class Sprig {
             "idle_continue_ms": 400,
         ]
         if Self.displayLists { open["page_format"] = "dl" }
+        if session.trace != nil { open["verbose"] = true }
         if !buffers.isEmpty {
             open["buffers"] = Dictionary(uniqueKeysWithValues: buffers.map { ($0.key.path, $0.value) })
         }
@@ -234,6 +247,7 @@ final class Sprig {
 
     func stop() {
         startTimeout?.cancel()
+        cancelEditWatch()
         session = nil
         pendingPages.removeAll()
         pageUpdate = nil
@@ -255,6 +269,7 @@ final class Sprig {
 
     func fallBack(_ reason: String, counts: Bool = true) {
         LeafLog.event("live preview off: \(engineDescription): \(reason)")
+        let outstandingEdit = editWatch != nil
         stop()
         state = .fallback("\(engineDescription): \(reason)")
         // Shell escape is refused on purpose and won't change by retrying.
@@ -263,7 +278,7 @@ final class Sprig {
         if let since = liveSince, Date().timeIntervalSince(since) > 120 { failures = 0 }
         liveSince = nil
         if counts { failures += 1 }
-        onFallback?()
+        onFallback?(outstandingEdit)
     }
 
     private func exited(_ p: Process) {
@@ -276,8 +291,10 @@ final class Sprig {
             unexpectedExits = 0
             fallBack("the live engine stopped unexpectedly")
         } else {
+            let outstandingEdit = editWatch != nil
+            stop()
             state = .off   // the next build starts it again
-            onFallback?()
+            onFallback?(outstandingEdit)
         }
     }
 
@@ -287,7 +304,30 @@ final class Sprig {
     func edit(file: URL, range: NSRange, text: String) {
         guard isRunning else { return }
         lastEditAt = Date()
-        send(["edit": file.path, "range": [range.location, range.length], "text": text])
+        cancelEditWatch()
+        editID += 1
+        let timeout = DispatchWorkItem { [weak self, id = editID] in
+            guard let self, self.editID == id, self.isRunning else { return }
+            let generation = self.expectedGeneration.map(String.init) ?? "unacknowledged"
+            LeafLog.event("live preview stalled: generation \(generation), edit \(id), \(LeafLog.name(file))")
+            self.fallBack("no preview for edit \(id) within \(self.editTimeout) seconds")
+        }
+        editWatch = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + editTimeout, execute: timeout)
+        send(["edit": file.path, "edit_id": editID, "range": [range.location, range.length], "text": text])
+    }
+
+    private func cancelEditWatch() {
+        editWatch?.cancel()
+        editWatch = nil
+        expectedGeneration = nil
+    }
+
+    // An idle continuation can finish in a later generation. A no-op can
+    // instead acknowledge a generation whose page we already displayed.
+    private func delivered(_ generation: Int) {
+        deliveredGeneration = generation
+        if let expectedGeneration, generation >= expectedGeneration { cancelEditWatch() }
     }
 
     /// The PDF view shows these pages (1-based; nil: unknown). The engine finishes the visible
@@ -356,12 +396,24 @@ final class Sprig {
     }
 
     private func handle(_ event: [String: Any], session: Session) {
+        if let trace = session.trace {
+            DispatchQueue.main.async {
+                guard self.session === session else { return }
+                trace(event)
+            }
+        }
         func index() -> SyncTeXIndex? {
             guard let path = event["synctex"] as? String,
                   let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
             return SyncTeXIndex(data, main: session.main, cutPage: event["page"] as? Int)
         }
-        if event["reloaded"] != nil {
+        if let id = event["edited"] as? Int, let generation = event["gen"] as? Int {
+            DispatchQueue.main.async {
+                guard self.session === session, self.editID == id else { return }
+                self.expectedGeneration = generation
+                if self.reloadsPending == 0 && self.deliveredGeneration >= generation { self.cancelEditWatch() }
+            }
+        } else if event["reloaded"] != nil {
             session.fontTable = nil
             session.fontPath = nil
             DispatchQueue.main.async {
@@ -369,6 +421,9 @@ final class Sprig {
                 self.reloadsPending = max(0, self.reloadsPending - 1)
                 self.newestGeneration = -1
                 self.completedGeneration = -1
+                self.deliveredGeneration = -1
+                // Reload carries every edit acknowledged before its pipe barrier.
+                if self.expectedGeneration != nil { self.expectedGeneration = 1 }
                 self.pendingPages.removeAll()
             }
         } else if event["opened"] != nil {
@@ -400,6 +455,7 @@ final class Sprig {
             }
             DispatchQueue.main.async {
                 guard self.session === session, self.accepts(generation) else { return }
+                self.delivered(generation)
                 if case .displayList(let source) = content { self.pendingPages[page] = source }
                 LeafLog.note("live page \(page) updated")
                 self.serial += 1
@@ -422,6 +478,7 @@ final class Sprig {
                     return
                 }
                 self.completedGeneration = generation
+                self.delivered(generation)
                 self.fullIndex = sources
                 let previous = self.fullPDF
                 self.fullPDF = copy

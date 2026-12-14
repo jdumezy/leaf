@@ -261,6 +261,12 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(cfg: Config, tx: Sender<Msg>) -> Result<Engine, String> {
+        let mut e = Self::new(cfg, tx);
+        e.spawn_root()?;
+        Ok(e)
+    }
+
+    fn new(cfg: Config, tx: Sender<Msg>) -> Engine {
         let mut e = Engine {
             cfg,
             tx,
@@ -317,8 +323,7 @@ impl Engine {
             let p = canonical(&p);
             e.texts.insert(p, Arc::new(t));
         }
-        e.spawn_root()?;
-        Ok(e)
+        e
     }
 
     fn live(&self, sub: &str) -> PathBuf {
