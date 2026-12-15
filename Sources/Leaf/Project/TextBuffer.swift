@@ -42,10 +42,24 @@ final class TextBuffer {
     var isClosed = false
     /// Every change to the text, however it was made (typing, Vim, a merge): the range it
     /// replaced in the text before the change, and the new text there. Feeds the live engine.
-    var onTextChange: ((NSRange, String) -> Void)? {
-        didSet { observer.onChange = onTextChange }
-    }
+    var onTextChange: ((NSRange, String) -> Void)?
     private let observer = StorageObserver()
+    private let editors = NSHashTable<EditorAttachment>.weakObjects()
+
+    /// An editor owns its attachment. During a view replacement, both layouts can
+    /// briefly use this storage, and each must receive edits until it detaches.
+    final class EditorAttachment {
+        let highlighter: Highlighter
+        let didEdit: () -> Void
+        let prepareForUndoableEdit: () -> Void
+
+        init(highlighter: Highlighter, didEdit: @escaping () -> Void,
+             prepareForUndoableEdit: @escaping () -> Void) {
+            self.highlighter = highlighter
+            self.didEdit = didEdit
+            self.prepareForUndoableEdit = prepareForUndoableEdit
+        }
+    }
 
     init?(url: URL) {
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -54,6 +68,9 @@ final class TextBuffer {
         self.diskText = text
         self.encoding = encoding
         self.storage = NSTextStorage(string: text)
+        observer.onChange = { [weak self] text, range, delta in
+            self?.storageEdited(text, range: range, delta: delta)
+        }
         storage.delegate = observer
         diskStamp = Self.stamp(of: url)
     }
@@ -88,13 +105,24 @@ final class TextBuffer {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
-    /// The attached editor's view of each edit: (text, new range, change in length).
-    var editorEdit: ((NSString, NSRange, Int) -> Void)? {
-        didSet { observer.editorEdit = editorEdit }
-    }
+    func attachEditor(_ editor: EditorAttachment) { editors.add(editor) }
 
-    /// The attached editor's line table: 1-based line of a UTF-16 offset, without scanning the text.
-    var lineLookup: ((Int) -> Int)?
+    func detachEditor(_ editor: EditorAttachment) { editors.remove(editor) }
+
+    /// A 1-based line number from an attached editor's UTF-16 line table.
+    func indexedLine(at offset: Int) -> Int? { editors.anyObject.map { $0.highlighter.line(at: offset) + 1 } }
+
+    private func storageEdited(_ text: NSString, range: NSRange, delta: Int) {
+        let attachments = editors.allObjects
+        for editor in attachments { editor.highlighter.edited(text, range: range, delta: delta) }
+        if let onTextChange {
+            let old = NSRange(location: range.location, length: range.length - delta)
+            onTextChange(old, text.substring(with: range))
+        }
+        // A newly started preview must see Compare's updated snapshot before it sees this edit.
+        noteEdit()
+        for editor in attachments { editor.didEdit() }
+    }
 
     // Keep at most one expensive detached LaTeX index across windows. TextKit colours belong
     // to the layout manager and must be repainted even when the index can be reused.
@@ -107,7 +135,7 @@ final class TextBuffer {
     private var indexedVersion: Int?
 
     func parkIndex(_ index: Highlighter) {
-        guard storage.length >= 1_000_000, index.markdown == nil else { return }
+        guard editors.anyObject == nil, storage.length >= 1_000_000, index.markdown == nil else { return }
         indexedVersion = observer.version
         Self.detachedIndex.setObject(index, forKey: indexKey)
     }
@@ -127,12 +155,65 @@ final class TextBuffer {
     func moved(to newURL: URL) { url = newURL }
 
     func noteEdit() {
-        // A character edit and the editor's textDidChange can both report
-        // the same mutation. Reloads and programmatic edits need only the first.
         guard notifiedVersion != observer.version else { return }
         notifiedVersion = observer.version
         editGeneration += 1
         onEdit?()
+    }
+
+    /// Inserts a comment above a real source line, inheriting its indentation.
+    /// The undo action belongs to the buffer and survives switching editor views.
+    func insertComment(_ comment: String, above line: Int) -> Int? {
+        guard line >= 0 else { return nil }
+        let text = storage.mutableString
+        let start: Int
+        if let index = editors.anyObject?.highlighter {
+            guard line <= index.line(at: text.length) else { return nil }
+            start = index.lineRange(line).location
+        } else {
+            var offset = 0
+            for _ in 0..<line {
+                let newline = text.range(of: "\n", options: .literal,
+                                         range: NSRange(location: offset, length: text.length - offset))
+                guard newline.location != NSNotFound else { return nil }
+                offset = NSMaxRange(newline)
+            }
+            start = offset
+        }
+        var end = start
+        while end < text.length {
+            let character = text.character(at: end)
+            guard character == 32 || character == 9 else { break }
+            end += 1
+        }
+        let indentation = text.substring(with: NSRange(location: start, length: end - start))
+        replaceUndoably(NSRange(location: start, length: 0), with: indentation + comment + "\n",
+                        actionName: "Add Comment")
+        return end - start
+    }
+
+    func replaceUndoably(_ range: NSRange, with replacement: String, actionName: String) {
+        guard NSMaxRange(range) <= storage.length else { return }
+        finishEditorUndoStep()
+        if !undoManager.groupsByEvent { undoManager.beginUndoGrouping() }
+        registerUndo(for: range, replacingWith: replacement, actionName: actionName)
+        if !undoManager.groupsByEvent { undoManager.endUndoGrouping() }
+        storage.replaceCharacters(in: range, with: replacement)
+    }
+
+    func finishEditorUndoStep() {
+        for editor in editors.allObjects { editor.prepareForUndoableEdit() }
+    }
+
+    private func registerUndo(for range: NSRange, replacingWith replacement: String, actionName: String) {
+        let previous = storage.mutableString.substring(with: range)
+        let inserted = NSRange(location: range.location, length: replacement.utf16.count)
+        undoManager.registerUndo(withTarget: storage) { [weak self] _ in
+            guard let self, NSMaxRange(inserted) <= self.storage.length else { return }
+            self.registerUndo(for: inserted, replacingWith: previous, actionName: actionName)
+            self.storage.replaceCharacters(in: inserted, with: previous)
+        }
+        undoManager.setActionName(actionName)
     }
 
     static func decode(_ data: Data) -> (String, String.Encoding) {
@@ -328,14 +409,12 @@ final class TextBuffer {
             selectedRange = NSRange(location: min(selectedRange.location, prefix + (replacement as NSString).length), length: 0)
         }
         undoManager.removeAllActions()
-        noteEdit()
         NotificationCenter.default.post(name: TextBuffer.didReplaceText, object: self)
     }
 
     /// Reports each processed edit of the storage as (range before the edit, new text).
     private final class StorageObserver: NSObject, NSTextStorageDelegate {
-        var editorEdit: ((NSString, NSRange, Int) -> Void)?
-        var onChange: ((NSRange, String) -> Void)?
+        var onChange: ((NSString, NSRange, Int) -> Void)?
         /// Bumped on every change to the characters.
         private(set) var version = 0
 
@@ -343,14 +422,10 @@ final class TextBuffer {
                          range editedRange: NSRange, changeInLength delta: Int) {
             guard editedMask.contains(.editedCharacters) else { return }
             version += 1
-            editorEdit?(textStorage.mutableString, editedRange, delta)
-            guard let onChange else { return }
-            let old = NSRange(location: editedRange.location, length: editedRange.length - delta)
-            onChange(old, textStorage.mutableString.substring(with: editedRange))
+            onChange?(textStorage.mutableString, editedRange, delta)
         }
     }
 
-    /// Posted after the text was replaced from outside the editor (reload, merge), so the editor
-    /// can recompute its line table, colours and gutter.
+    /// Posted after a disk replacement has cleared undo history and updated the selection.
     static let didReplaceText = Notification.Name("LeafTextBufferDidReplaceText")
 }

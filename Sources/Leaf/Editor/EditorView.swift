@@ -56,18 +56,7 @@ struct EditorView: NSViewRepresentable {
                                      lint: buffer.isMarkdown ? [] : model.visibleLintDiagnostics)
         coordinator.refreshPreviewMacros(model.macros)
         coordinator.setLanguage(model.settings.language)
-        if let request = model.revealRequest, request.file == buffer.url.standardizedFileURL,
-           coordinator.lastReveal != request.id {
-            coordinator.lastReveal = request.id
-            DispatchQueue.main.async {
-                if let comment = request.insertAbove {
-                    coordinator.insertLine(comment, above: request.line)
-                } else {
-                    coordinator.reveal(line: request.line, column: request.column, length: request.length,
-                                       selects: request.selects)
-                }
-            }
-        }
+        if let request = model.revealRequest { coordinator.scheduleReveal(request) }
     }
 
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
@@ -83,7 +72,8 @@ struct EditorView: NSViewRepresentable {
         var completion: CitationCompletion?
         var commands: CommandCompletion?
         var vimBuffer: TextViewVimBuffer?
-        var lastReveal: UUID?
+        private var lastReveal: UUID?
+        private var attachment: TextBuffer.EditorAttachment?
         fileprivate var preview: EquationPreview?
         private var compileSignature = ""
         private var lintSignature = ""
@@ -117,8 +107,7 @@ struct EditorView: NSViewRepresentable {
                 textView.vim?.finishEditing()
                 old.selectedRange = textView.selectedRange()
                 old.scrollAnchor = scrollAnchor(in: textView)
-                old.editorEdit = nil
-                old.lineLookup = nil
+                if let attachment { old.detachEditor(attachment) }
                 old.storage.removeLayoutManager(layoutManager)
                 old.parkIndex(textView.highlighter)
             }
@@ -134,10 +123,6 @@ struct EditorView: NSViewRepresentable {
             let highlighter = cached ?? Highlighter()
             textView.highlighter = highlighter
             highlighter.markdown = buffer.isMarkdown ? MarkdownHighlight() : nil
-            buffer.editorEdit = { [weak highlighter] text, range, delta in
-                highlighter?.edited(text, range: range, delta: delta)
-            }
-            buffer.lineLookup = { [weak highlighter] offset in (highlighter?.line(at: offset) ?? 0) + 1 }
             if buffer.isMarkdown {
                 textView.inlineErrors = [:]
                 textView.lineMarkers = [:]
@@ -154,6 +139,14 @@ struct EditorView: NSViewRepresentable {
             } else {
                 highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: true)
             }
+            let attachment = TextBuffer.EditorAttachment(highlighter: highlighter, didEdit: { [weak self] in
+                self?.scheduleGitDiff()
+            }, prepareForUndoableEdit: { [weak textView] in
+                textView?.vim?.prepareForHostUndo()
+                textView?.breakUndoCoalescing()
+            })
+            self.attachment = attachment
+            buffer.attachEditor(attachment)
             compileSignature = ""
             lintSignature = ""
             let selection = NSRange(location: min(buffer.selectedRange.location, buffer.storage.length), length: 0)
@@ -206,12 +199,12 @@ struct EditorView: NSViewRepresentable {
             commands?.hide()
             if let textView, let layoutManager = textView.layoutManager, let buffer {
                 buffer.selectedRange = textView.selectedRange()
-                buffer.editorEdit = nil
-                buffer.lineLookup = nil
+                if let attachment { buffer.detachEditor(attachment) }
                 buffer.storage.removeLayoutManager(layoutManager)
                 buffer.parkIndex(textView.highlighter)
                 textView.highlighter = Highlighter()
                 self.buffer = nil
+                attachment = nil
             }
         }
 
@@ -223,10 +216,7 @@ struct EditorView: NSViewRepresentable {
             let hitch = HitchLog.begin()
             defer { HitchLog.end(hitch, "editor text change") }
             guard let textView, let buffer else { return }
-            buffer.noteEdit()
-            scheduleGitDiff()
             updateCaretPosition()   // the selection changed before the line table was updated
-            textView.refreshGutter()
             if buffer.isMarkdown {
                 textView.setNeedsDisplay(textView.visibleRect)
                 return
@@ -236,18 +226,12 @@ struct EditorView: NSViewRepresentable {
             updatePreview()
         }
 
-        /// The buffer's text was replaced from outside (an agent's edit reloaded or merged):
-        /// recompute the line table, colours, gutter and caret position.
+        /// A disk replacement also invalidates the diagnostic and selection state.
         @objc func bufferReplacedText(_ notification: Notification) {
-            guard let textView, let layoutManager = textView.layoutManager,
-                  let buffer, notification.object as? TextBuffer === buffer else { return }
-            textView.highlighter.update(layoutManager: layoutManager, text: buffer.storage.mutableString, full: !buffer.isMarkdown)
+            guard let buffer, notification.object as? TextBuffer === buffer else { return }
             compileSignature = ""
             lintSignature = ""
-            scheduleGitDiff(delay: 0)
             updateCaretPosition()
-            textView.refreshGutter()
-            textView.needsDisplay = true
         }
 
         private func updateCaretPosition() {
@@ -508,20 +492,16 @@ struct EditorView: NSViewRepresentable {
             textView.setNeedsDisplay(textView.visibleRect)
         }
 
-        /// Inserts `text` as its own line above `line`, indented like it, as one undoable edit.
-        func insertLine(_ text: String, above line: Int) {
-            guard let textView else { return }
-            let range = textView.highlighter.lineRange(line)
-            let ns = textView.string as NSString
-            let lineText = ns.substring(with: NSRange(location: range.location, length: min(range.length, ns.length - range.location)))
-            let indent = String(lineText.prefix { $0 == " " || $0 == "\t" })
-            let insertion = indent + text + "\n"
-            let at = NSRange(location: range.location, length: 0)
-            guard textView.shouldChangeText(in: at, replacementString: insertion) else { return }
-            textView.textStorage?.replaceCharacters(in: at, with: insertion)
-            textView.didChangeText()
-            textView.undoManager?.setActionName("Add Comment")
-            reveal(line: line, column: (indent as NSString).length, length: (text as NSString).length)
+        func scheduleReveal(_ request: RevealRequest) {
+            guard request.file == buffer?.url.standardizedFileURL, lastReveal != request.id else { return }
+            lastReveal = request.id
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let buffer = self.buffer, buffer === self.model.currentBuffer,
+                      buffer.url.standardizedFileURL == request.file,
+                      self.model.revealRequest?.id == request.id else { return }
+                self.model.revealRequest = nil
+                self.reveal(line: request.line, column: request.column, length: request.length, selects: request.selects)
+            }
         }
 
         func reveal(line: Int, column: Int, length: Int = 0, selects: Bool = false) {

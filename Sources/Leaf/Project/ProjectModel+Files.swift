@@ -31,9 +31,6 @@ extension ProjectModel {
                 for (main, other) in self.inactive where other.comparison.active && self.index.files(for: main).contains(buffer.url) {
                     other.comparison.edit(buffer, range: range, text: text)
                 }
-                // Hand over only after updating the marked snapshot. A newly
-                // opened helper must never receive this delta a second time.
-                buffer.noteEdit()
             }
             buffer.onConflict = { [weak self, weak buffer] in
                 guard let self, let buffer else { return }
@@ -185,9 +182,18 @@ extension ProjectModel {
     }
 
     func reveal(file: URL, line: Int, column: Int = 0, length: Int = 0, insertAbove: String? = nil) {
+        let file = file.standardizedFileURL, line = max(0, line)
         select(file)
-        revealRequest = RevealRequest(file: file.standardizedFileURL, line: max(0, line), column: column,
-                                      length: length, insertAbove: insertAbove)
+        guard let buffer = currentBuffer, buffer.url == file else { return }
+        if let comment = insertAbove {
+            guard let indent = buffer.insertComment(comment, above: line) else {
+                flash("Couldn’t find where that text comes from in the source.")
+                return
+            }
+            revealRequest = RevealRequest(file: file, line: line, column: indent, length: comment.utf16.count)
+        } else {
+            revealRequest = RevealRequest(file: file, line: line, column: column, length: length)
+        }
     }
 
     // MARK: File changes

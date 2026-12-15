@@ -22,8 +22,6 @@ struct RevealRequest: Equatable {
     var line: Int        // 0-based
     var column: Int = 0
     var length: Int = 0  // > 0: select this many characters (e.g. the word clicked in the PDF)
-    /// A comment line to insert above `line` (with its indentation) before revealing it.
-    var insertAbove: String?
     /// Select the `length` characters (a search result) instead of only flashing them.
     var selects = false
 }
@@ -248,7 +246,7 @@ final class ProjectModel {
         lastChange = nil
         let text = buffer.storage.mutableString
         let start = min(change.range.location, text.length)
-        let line = buffer.lineLookup?(start) ?? Self.countLines(text, upTo: start)
+        let line = buffer.indexedLine(at: start) ?? Self.countLines(text, upTo: start)
         let added = change.text.utf16.reduce(0) { $0 + ($1 == 10 ? 1 : 0) }
         let last = line + added + Self.linesToParagraphEnd(text, from: min(start + (change.text as NSString).length, text.length))
         let now = Date()

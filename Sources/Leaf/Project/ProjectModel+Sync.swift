@@ -87,8 +87,7 @@ extension ProjectModel {
     }
 
     /// Adds `% COMMENT: …` above the source line of the text selected in the PDF.
-    func addComment(_ note: String, at anchor: PDFTextAnchor) {
-        guard let line = Self.commentLine(note, on: anchor.text) else { return }
+    func addComment(line: String, at anchor: PDFTextAnchor) {
         if let source = anchor.source {
             if layout == .pdf { layout = .split }
             reveal(file: source.file, line: source.line, insertAbove: line)

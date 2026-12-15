@@ -14,6 +14,26 @@ struct PDFTextAnchor: Equatable, Identifiable {
     var source: Source?
 }
 
+/// One popover presentation. Return and the default button can both deliver its action.
+final class PDFCommentDraft: Identifiable {
+    let anchor: PDFTextAnchor
+    private var submitted = false
+
+    init(anchor: PDFTextAnchor, model: ProjectModel) {
+        self.anchor = anchor
+        // Finish a Vim insert when opening the form, before its later submit event.
+        model.currentBuffer?.finishEditorUndoStep()
+    }
+
+    @discardableResult
+    func submit(_ note: String, to model: ProjectModel) -> Bool {
+        guard !submitted, let line = ProjectModel.commentLine(note, on: anchor.text) else { return false }
+        submitted = true
+        model.addComment(line: line, at: anchor)
+        return true
+    }
+}
+
 /// A forward-search target in the PDF (page is 1-based, rect in PDF page coordinates).
 struct PDFSyncTarget: Equatable {
     let id = UUID()
@@ -158,7 +178,7 @@ struct PDFPane: View {
     @Environment(\.colorScheme) private var colorScheme
     /// Where the PDF selection ends, in the pane's coordinates (top-left origin).
     @State private var selectionRect: CGRect?
-    @State private var comment: PDFTextAnchor?
+    @State private var comment: PDFCommentDraft?
     @State private var commentRect: CGRect?
 
     var body: some View {
@@ -236,11 +256,11 @@ struct PDFPane: View {
                     // Opening the popover can take key focus from the PDF.
                     // Keep the draft and its presentation anchor independent of the selection.
                     if let rect = comment == nil ? selectionRect : commentRect,
-                       let selection = comment ?? model.pdfSelection {
+                       let selection = comment?.anchor ?? model.pdfSelection {
                         GeometryReader { geo in
                             Button {
                                 commentRect = rect
-                                comment = selection
+                                comment = PDFCommentDraft(anchor: selection, model: model)
                             } label: {
                                 Image(systemName: "text.bubble")
                                     .frame(width: 30, height: 30)
@@ -252,8 +272,8 @@ struct PDFPane: View {
                                 .glassEffect(.regular.interactive(), in: .circle)
                                 .opacity(comment == nil ? 1 : 0)
                                 .allowsHitTesting(comment == nil)
-                                .popover(item: $comment, arrowEdge: .top) { anchor in
-                                    CommentForm(model: model, anchor: anchor)
+                                .popover(item: $comment, arrowEdge: .top) { draft in
+                                    CommentForm(model: model, draft: draft)
                                 }
                                 .position(x: min(max(rect.maxX + 22, 22), geo.size.width - 22),
                                           y: min(max(rect.minY - 20, 20), geo.size.height - 20))
@@ -470,14 +490,14 @@ private struct VellumPane: NSViewRepresentable {
 
 private struct CommentForm: View {
     let model: ProjectModel
-    let anchor: PDFTextAnchor
+    let draft: PDFCommentDraft
     @Environment(\.dismiss) private var dismiss
     @State private var note = ""
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            let quote = anchor.text.replacingOccurrences(of: "\n", with: " ")
+            let quote = draft.anchor.text.replacingOccurrences(of: "\n", with: " ")
             Text("“\(quote.count > 80 ? String(quote.prefix(77)) + "…" : quote)”")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -503,9 +523,7 @@ private struct CommentForm: View {
     }
 
     private func submit() {
-        guard !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        dismiss()
-        model.addComment(note, at: anchor)
+        if draft.submit(note, to: model) { dismiss() }
     }
 }
 

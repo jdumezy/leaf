@@ -23,11 +23,8 @@ final class LineNumberRuler: NSRulerView {
     override func drawHashMarksAndLabels(in rect: NSRect) {
         let hitch = HitchLog.begin()
         defer { HitchLog.end(hitch, "line-number gutter") }
-        guard let editor, let layoutManager = editor.layoutManager, let container = editor.textContainer else { return }
+        guard let editor, let layoutManager = editor.layoutManager else { return }
         let highlighter = editor.highlighter
-        let visible = editor.visibleRect
-        let glyphRange = layoutManager.glyphRange(forBoundingRect: visible, in: container)
-        let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
         let font = NSFont.monospacedDigitSystemFont(ofSize: max(9, (editor.font?.pointSize ?? 13) - 2), weight: .regular)
         let caretLine = highlighter.line(at: editor.selectedRange().location)
         // As wide as the largest line number needs (at least two digits), plus the marker column.
@@ -40,27 +37,14 @@ final class LineNumberRuler: NSRulerView {
         }
         let inset = editor.textContainerOrigin.y
 
-        var line = highlighter.line(at: charRange.location)
-        let lastLine = highlighter.line(at: NSMaxRange(charRange))
+        let fragments = lineFragments(in: editor.visibleRect)
         let markers = editor.lineMarkers
         let git = editor.gitChanges
-        while line <= lastLine {
-            let lineChars = highlighter.lineRange(line)
-            let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: lineChars.location, length: 0),
-                                                  actualCharacterRange: nil)
-            var fragment = NSRect.zero
-            if lineChars.location >= length {
-                fragment = layoutManager.extraLineFragmentRect
-                if fragment.isEmpty { break }
-            } else {
-                fragment = layoutManager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-            }
+        for (line, lineChars, glyph, fragment) in fragments {
             let y = convert(NSPoint(x: 0, y: fragment.minY + inset), from: editor).y
             // The text's baseline in this fragment (glyphs sit at the bottom of the fixed-height line).
             let textFont = editor.font ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
-            let baseline: CGFloat = lineChars.location >= length
-                ? fragment.height + textFont.descender
-                : layoutManager.location(forGlyphAt: glyphs.location).y
+            let baseline = glyph.map { layoutManager.location(forGlyphAt: $0).y } ?? fragment.height + textFont.descender
             let isCaret = line == caretLine
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
@@ -82,7 +66,7 @@ final class LineNumberRuler: NSRulerView {
                              xRadius: 1.5, yRadius: 1.5).fill()
             }
             if git.deletedAbove.contains(line) { drawDeletion(atY: y) }
-            if line == lastLine, git.deletedAbove.contains(line + 1), lineChars.location < length {
+            if line == fragments.last?.line, git.deletedAbove.contains(line + 1), lineChars.location < length {
                 let lastGlyph = layoutManager.glyphIndexForCharacter(at: max(lineChars.location, NSMaxRange(lineChars) - 1))
                 let end = layoutManager.lineFragmentRect(forGlyphAt: lastGlyph, effectiveRange: nil).maxY
                 drawDeletion(atY: convert(NSPoint(x: 0, y: end + inset), from: editor).y)
@@ -93,7 +77,26 @@ final class LineNumberRuler: NSRulerView {
                 color.setFill()
                 NSBezierPath(ovalIn: dot).fill()
             }
-            line += 1
+        }
+    }
+
+    /// The first laid-out fragment of each source line near the viewport.
+    func lineFragments(in rect: NSRect) -> [(line: Int, chars: NSRange, glyph: Int?, rect: NSRect)] {
+        guard let editor, let layout = editor.layoutManager, let container = editor.textContainer,
+              let storage = editor.textStorage else { return [] }
+        let origin = editor.textContainerOrigin
+        let glyphs = layout.glyphRange(forBoundingRect: rect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
+        let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let index = editor.highlighter
+        let first = index.line(at: chars.location), last = index.line(at: NSMaxRange(chars))
+        return (first...last).compactMap { line in
+            let range = index.lineRange(line)
+            if range.location >= storage.length {
+                let extra = layout.extraLineFragmentRect
+                return extra.isEmpty ? nil : (line, range, nil, extra)
+            }
+            let glyph = layout.glyphIndexForCharacter(at: range.location)
+            return (line, range, glyph, layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil))
         }
     }
 

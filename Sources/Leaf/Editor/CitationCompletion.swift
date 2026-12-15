@@ -301,14 +301,17 @@ final class CitationCompletion {
     }
 
     private func insert(key: String, in textView: LeafTextView) {
-        let range = partialRange
+        Self.insert(key: key, replacing: partialRange, in: textView)
+        hide()
+    }
+
+    static func insert(key: String, replacing range: NSRange, in textView: LeafTextView) {
         guard range.location != NSNotFound, NSMaxRange(range) <= (textView.string as NSString).length else { return }
         if textView.shouldChangeText(in: range, replacementString: key) {
             textView.textStorage?.replaceCharacters(in: range, with: key)
             textView.didChangeText()
             textView.setSelectedRange(NSRange(location: range.location + (key as NSString).length, length: 0))
         }
-        hide()
     }
 
     private func startOnlineSearch() {

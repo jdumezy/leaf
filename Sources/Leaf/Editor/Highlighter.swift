@@ -126,7 +126,10 @@ final class Highlighter {
     /// replacement from outside. Edits made in the editor arrive through `edited` instead.
     func update(layoutManager: NSLayoutManager, text: NSString, full: Bool) {
         if let markdown {
-            if full { damage = IndexSet(integersIn: 0..<NSMaxRange(markdown.reset(text))) }
+            if full {
+                damage = IndexSet(integersIn: 0..<NSMaxRange(markdown.reset(text)))
+                onDamage?()
+            }
             return
         }
         guard full else { return }

@@ -179,8 +179,8 @@ extension ProjectModel {
             let storage = buffer.storage
             let end = storage.length
             let glue = end == 0 ? "" : storage.string.hasSuffix("\n\n") ? "" : storage.string.hasSuffix("\n") ? "\n" : "\n\n"
-            storage.replaceCharacters(in: NSRange(location: end, length: 0), with: glue + entry + "\n")
-            buffer.noteEdit()
+            buffer.replaceUndoably(NSRange(location: end, length: 0), with: glue + entry + "\n",
+                                   actionName: "Add Bibliography Entry")
             return buffer.save() || !buffer.isDirty
         }
         // Keep the file's encoding; never read an existing file as empty and overwrite it.
@@ -324,10 +324,8 @@ extension ProjectModel {
     /// Whole-file replacement through the editor buffer when open (one undo step), else on disk.
     private func replaceContents(of url: URL, with text: String) {
         if let buffer = buffers[url.standardizedFileURL] {
-            let storage = buffer.storage
-            guard storage.string != text else { return }
-            storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: text)
-            buffer.noteEdit()
+            guard let edit = SourceDiff.replacement(from: buffer.text, to: text) else { return }
+            buffer.replaceUndoably(edit.range, with: edit.text, actionName: "Update Citations")
             _ = buffer.save()
         } else {
             try? text.write(to: url.resolvingSymlinksInPath(), atomically: true, encoding: .utf8)

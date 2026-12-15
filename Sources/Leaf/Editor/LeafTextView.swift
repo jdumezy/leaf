@@ -12,6 +12,7 @@ final class LeafTextView: NSTextView {
         highlighter.onDamage = { [weak self] in
             guard let self else { return }
             self.setNeedsDisplay(self.visibleRect)
+            self.refreshGutter()
         }
     }
     /// Gutter markers per 0-based line.
