@@ -3,11 +3,13 @@ import Foundation
 /// Byte offsets are into the original UTF-8. Trivia stays in the source, so reflowing
 /// a paragraph doesn't turn every space into an edit.
 struct TeXTokens {
-    enum Kind { case word, format, math, display, alignment, reference, structural, opaque, boundary, spacing }
+    enum Kind { case word, format, math, display, reference, structural, opaque, boundary, spacing }
     struct Token {
         let bytes: ArraySlice<UInt8>
         let line: Int
         let kind: Kind
+        var alignmentStart: Int?
+        var plainCell = false
         var start: Int { bytes.startIndex }
         var end: Int { bytes.endIndex }
         var text: String { String(decoding: bytes, as: UTF8.self) }
@@ -54,10 +56,44 @@ struct TeXTokens {
     private var i = 0
     private var line = 0
 
+    // TeX decides whether a row starts with an omission or a rule before
+    // entering the cell template. Discover alignments from their syntax,
+    // including user-defined wrappers. Resolve the whole frame on close so
+    // the first cell and nested tables get the outermost safe anchor too.
+    private struct Frame {
+        let first: Int
+        let name: String
+        var alignment = false
+    }
+    private var frames = [Frame]()
+
+    private mutating func closeFrame() {
+        guard let frame = frames.popLast(), frame.alignment, frame.first < tokens.count else { return }
+        let opener = tokens[frame.first]
+        // Only ordinary text columns have predictable argument scanning.
+        // Measuring environments may run a cell repeatedly (including writes).
+        let plain = opener.text.contains(/^\\begin\{tabular\}\s*\{[lcr| ]+\}$/)
+        var cell = frame.first + 1
+        for n in frame.first..<tokens.count {
+            tokens[n].alignmentStart = opener.start
+            tokens[n].plainCell = false
+            guard plain, n == tokens.count - 1 || tokens[n].text == "&" || tokens[n].text.hasPrefix("\\\\") else { continue }
+            if cell < n, tokens[cell..<n].allSatisfy({ $0.kind == .word }) {
+                for j in cell..<n { tokens[j].plainCell = true }
+            }
+            cell = n + 1
+        }
+    }
+
+    private mutating func signalAlignment() {
+        if !frames.isEmpty { frames[frames.count - 1].alignment = true }
+    }
+
     init(_ text: String, main: Bool) {
         bytes = Array(text.utf8)
         tokens.reserveCapacity(bytes.count / 5)
         hasBody = !main
+        defer { while !frames.isEmpty { closeFrame() } }
         while i < bytes.count {
             if space(bytes[i]) {
                 advance()
@@ -80,8 +116,17 @@ struct TeXTokens {
                 continue
             }
             if hasBody {
-                let token = Token(bytes: bytes[start..<i], line: first, kind: kind)
+                var token = Token(bytes: bytes[start..<i], line: first, kind: kind)
+                // A delimited formula or argument is already atomic. Never
+                // put a destination inside it or replay a nested alignment.
+                if kind != .word && token.bytes.contains(92) &&
+                    token.text.contains(/\\(?:begin\s*\{|[hv]align\b)/) &&
+                    (token.bytes.contains(38) || token.text.contains(/\\\\|\\(?:cr|omit|noalign|multicolumn|hline|[a-z]+rule)\b/)) {
+                    token.alignmentStart = start
+                }
                 if !token.isBlank { tokens.append(token) }
+                if let ending, frames.last?.name == ending { closeFrame() }
+                ending = nil
             }
         }
         end = i
@@ -168,6 +213,7 @@ struct TeXTokens {
     private static let literals: Set<String> = ["verbatim", "Verbatim", "lstlisting", "minted", "comment",
         "filecontents", "tikzpicture", "picture", "algorithmic", "luacode", "alltt", "SaveVerbatim"]
 
+    private var ending: String?
     private mutating func scan(preamble: Bool) -> Kind {
         switch byte {
         case 37:
@@ -184,7 +230,11 @@ struct TeXTokens {
             }
             return through("$") ? .math : .opaque
         case 92: break
-        case 38, 35, 125, 94, 95, 126:
+        case 38:
+            signalAlignment()
+            advance()
+            return .opaque
+        case 35, 125, 94, 95, 126:
             advance()
             return .opaque
         default:
@@ -194,6 +244,10 @@ struct TeXTokens {
 
         let first = line
         let name = control()
+        if ["\\", "cr", "crcr", "tabularnewline", "omit", "span", "multispan", "multicolumn",
+            "noalign", "hline", "cline", "toprule", "midrule", "bottomrule", "cmidrule"].contains(name) {
+            signalAlignment()
+        }
         if name == "(" { return through(#"\)"#) ? .math : .opaque }
         if name == "[" { return through(#"\]"#) ? .display : .opaque }
         if byte == 42 { i += 1 }
@@ -219,17 +273,23 @@ struct TeXTokens {
             guard group() else { return .opaque }
             let env = String(decoding: bytes[(at + 1)..<(i - 1)], as: UTF8.self)
             if env == "document" { return .boundary }
-            if name == "end" { return .structural }
+            if name == "end" {
+                if !preamble { ending = env }
+                return .structural
+            }
             let base = env.hasSuffix("*") ? String(env.dropLast()) : env
             let closing = "\\end{\(env)}"
             if Self.literals.contains(base) {
                 _ = through(closing, literal: true)
                 return .structural
             }
-            if Self.alignments.contains(base) { return through(closing) ? .alignment : .opaque }
             if ["equation", "displaymath", "math"].contains(base) {
                 guard through(closing) else { return .opaque }
                 return base == "math" ? .math : .display
+            }
+            if !preamble {
+                // Display math needs protection even with one row and no tabs.
+                frames.append(Frame(first: tokens.count, name: env, alignment: Self.alignments.contains(base)))
             }
         }
         let isInput = name == "input" || name == "include" || name == "subfile"

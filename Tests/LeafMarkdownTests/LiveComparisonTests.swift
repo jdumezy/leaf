@@ -82,7 +82,7 @@ final class LiveComparisonTests: XCTestCase {
         try waitUntil { snapshots.contains(generation) }
     }
 
-    func testStalledEditBuildsLatestComparison() throws {
+    func testStalledEditRestartsThenBacksOffAndRecoversLatestComparison() throws {
         let m = try project()
         defer { m.closeProject() }
         let helper = m.root.appendingPathComponent("silent-helper")
@@ -98,8 +98,11 @@ final class LiveComparisonTests: XCTestCase {
         """#
         try script.write(to: helper, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let original = m.live.helper
+        var opened = 0
+        m.live.trace = { if $0["opened"] != nil { opened += 1 } }
         m.live.helper = helper
-        m.live.editTimeout = 1
+        m.live.editTimeout = 0.5
         let pdf = try XCTUnwrap(m.compiler.pdfURL)
         m.comparison.typeset = { _, _, main, _, buffers in
             XCTAssertTrue(buffers[main]?.contains("\\LeafAdd{Latest}") == true)
@@ -109,9 +112,58 @@ final class LiveComparisonTests: XCTestCase {
         try waitUntil { m.comparison.active && m.live.state == .live }
         let buffer = try XCTUnwrap(m.currentBuffer)
         buffer.storage.replaceCharacters(in: (buffer.text as NSString).range(of: "Original"), with: "Latest")
+        try waitUntil { opened == 2 }
+        XCTAssertNil(m.comparison.displayedBuild)
+        m.live.helper = original
         try waitUntil { m.comparison.displayedBuild != nil }
         guard case .fallback(let reason) = m.live.state else { return XCTFail("Expected a stalled preview") }
-        XCTAssertTrue(reason.contains("no preview for edit"))
+        XCTAssertTrue(reason.contains("no progress"))
+        XCTAssertGreaterThan(try XCTUnwrap(m.live.retryDelay), 0)
+        m.live.editTimeout = 10
+        try waitUntil { opened == 3 && m.live.state == .live && m.comparison.displayedBuild == nil }
+        let shown = try XCTUnwrap(m.displayedPDF)
+        let recovered = try XCTUnwrap(VellumDocument(url: shown.url))
+        XCTAssertTrue(recovered.pages.first?.text.string.contains("Latest") == true)
+        XCTAssertEqual([1, 2, 3, 10].map { Sprig.backoff(failures: $0) }, [0, 2, 4, 60])
+    }
+
+    func testLongRunWithProgressAndUnchangedPageDoesNotRestart() throws {
+        let m = try project()
+        defer { m.closeProject() }
+        let helper = m.root.appendingPathComponent("slow-helper")
+        let script = #"""
+        #!/bin/sh
+        read -r open
+        echo '{"opened":true}'
+        read -r visible
+        read -r edit
+        echo '{"edited":1,"gen":2}'
+        for page in 1 2 3 4 5
+        do
+            sleep 0.18
+            echo "{\"shipped\":$page,\"gen\":2}"
+        done
+        echo '{"unchanged":5,"gen":2}'
+        cat >/dev/null
+        """#
+        try script.write(to: helper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        var opened = 0, unchanged = false
+        m.live.trace = {
+            if $0["opened"] != nil { opened += 1 }
+            if $0["unchanged"] != nil { unchanged = true }
+        }
+        m.live.helper = helper
+        m.live.editTimeout = 0.5
+        m.comparison.toggle()
+        try waitUntil { m.comparison.active && m.live.state == .live }
+        let buffer = try XCTUnwrap(m.currentBuffer)
+        buffer.storage.replaceCharacters(in: (buffer.text as NSString).range(of: "Original"), with: "Latest")
+        try waitUntil { unchanged || opened > 1 }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        XCTAssertTrue(unchanged)
+        XCTAssertEqual(opened, 1)
+        XCTAssertEqual(m.live.state, .live)
     }
 
     func testRapidEditsAcrossReloadAndFinishers() throws {
@@ -171,7 +223,7 @@ final class LiveComparisonTests: XCTestCase {
         }
     }
 
-    func testMarkedEditsReachVellumAndErrorsTakeComparisonRoute() throws {
+    func testMarkedEditsReachVellumAndErrorsKeepSession() throws {
         let m = try project()
         defer { m.closeProject() }
         let root = m.root
@@ -253,22 +305,22 @@ final class LiveComparisonTests: XCTestCase {
         // A PDF finisher can take long enough for an intervening complete
         // live PDF to have replaced the one from the initial reload.
         let lastGood = try XCTUnwrap(m.displayedPDF)
-        // Exercise the real live error event. A nested sandbox is unavailable
-        // in some test environments, so intercept the latexmk invocation.
-        m.comparison.typeset = { _, _, main, _, buffers in
-            let body = try XCTUnwrap(buffers[main]?.components(separatedBy: "\\begin{document}").last)
-            XCTAssertTrue(body.contains("\\LeafAdd{azure}"))
-            XCTAssertTrue(body.contains("\\compareonly"))
-            XCTAssertTrue(body.contains("\\LeafAdd{paragraph}"))
-            throw ComparisonError("Test comparison diagnostic")
+        m.live.trace = { _ in XCTFail("Unexpected new session") }
+        m.comparison.typeset = { _, _, _, _, _ in
+            XCTFail("A marked TeX error must not launch latexmk")
+            throw ComparisonError("Unexpected comparison build")
         }
         buffer.storage.replaceCharacters(in: (buffer.text as NSString).range(of: "Fresh"), with: "\\compareonly")
         try waitUntil { m.comparison.failed }
-        XCTAssertEqual(m.comparison.status, "Test comparison diagnostic")
-        XCTAssertFalse(m.live.isRunning)
-        XCTAssertEqual(m.displayedPDF, lastGood)
+        XCTAssertFalse(m.comparison.status.isEmpty)
+        // Let nonstop TeX finish and the autosave debounce expire.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.85))
+        XCTAssertTrue(m.comparison.failed)
+        XCTAssertEqual(m.live.state, .live)
+        XCTAssertEqual(m.displayedPDF?.url, lastGood.url)
+        XCTAssertNil(m.live.pageUpdate)
 
-        // The next correction reopens Sprig on the latest marked buffer.
+        // The next correction reuses the same marked buffer and helper.
         let broken = (buffer.text as NSString).range(of: "\\compareonly", options: .backwards)
         buffer.storage.replaceCharacters(in: broken, with: "Corrected")
         try waitUntil { m.live.isRunning && m.displayedPDF != lastGood && !m.comparison.failed }

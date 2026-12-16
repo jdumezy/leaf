@@ -315,13 +315,20 @@ final class PDFComparison {
         if model.previewRetry == nil && !model.live.isRunning { fallback() }
     }
 
-    /// Nonstop mode can still send pages and done after a TeX error. Retire
-    /// that session before it can cancel the fallback or publish a broken PDF.
-    func liveError(file: String, line: Int) {
-        guard active, let document, document.live.isRunning else { return }
-        LeafLog.event("compare path=latexmk reason=live-error file=\((file as NSString).lastPathComponent) line=\(line)")
-        document.live.stop()
-        fallback(after: 0.6)
+    /// Reject the failed output, keeping Sprig's marked buffer and snapshots
+    /// for the next incremental edit. Restore any already patched pages too.
+    func liveError(file: String, line: Int, message: String) -> Bool {
+        guard active, let model, let document, model.document === document, document.live.isRunning else { return false }
+        let name = (file as NSString).lastPathComponent
+        LeafLog.event("compare path=live reason=live-error file=\(name) line=\(line)")
+        cancelBuild()
+        failed = true
+        let location = name.isEmpty ? "Comparison" : "\(name):\(line)"
+        status = "\(location) \(message.isEmpty ? "TeX error" : String(message.prefix(240)))"
+        if document.live.pageUpdate != nil, let shown = document.displayedPDF {
+            model.show(shown.url, origin: shown.origin)
+        }
+        return true
     }
 
     /// Retry the nearest marked region just once, without replaying old TeX.
@@ -385,6 +392,8 @@ final class PDFComparison {
                     self.status = ""
                     self.displayedBuild = job
                     model.show(pdf, origin: .comparison(model.displayCounter + 1), in: document)
+                    document.live.buildSucceeded()
+                    if model.document === document, document.live.canRetry { model.startLivePreview() }
                 case .failure(let error):
                     log.end(.failed)
                     if let diagnostic = error as? ComparisonBuild.TeXError,

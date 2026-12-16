@@ -35,6 +35,10 @@ struct SourceDiff {
         #"\AddToHook{begindocument/before}{\RequirePackage{xcolor}}"#,
         #"\protected\long\def\LeafAdd#1{{\color[RGB]{20,98,214}#1}}"#,
         #"\protected\def\LeafBar{\llap{\LeafAdd{\vrule width1.5pt height7pt}\kern3pt}}"#,
+        // A table may never start a paragraph (longtable, a boxed
+        // tabular or a display). Place the bar outside the scanner.
+        #"\protected\def\LeafTableMark#1{\ifvmode\vbox to0pt{\hbox{\LeafAt{#1}\LeafBar}\vss}\nobreak"#,
+        #"\else\LeafAt{#1}\LeafBar\fi}"#,
         // A vertical zero-height box belongs to the preceding paragraph. Attach
         // the bar and its destination to the first actual line, even across a break.
         #"\protected\def\LeafMark#1{\ifvmode\AddToHookNext{para/begin}{\LeafAt{#1}\LeafBar}"#,
@@ -63,21 +67,20 @@ struct SourceDiff {
         let now = TeXTokens(text, main: main)
         guard now.hasBody else { return Marked(text: text, changes: [], inputs: now.inputs) }
         let old = head.tokens, new = now.tokens
-        var result = [UInt8]()
-        result.reserveCapacity(now.bytes.count + 1024)
-        if main { result += Self.preamble.utf8 }
         var changes: [Change] = []
-        var cursor = 0
+        // Markers for later rows can precede earlier cell highlights.
+        // Collect insertions at original byte offsets, preserving their order.
+        var insertions = [(Int, String)]()
         for (removed, added) in Self.edits(old, new) {
             let at = added.lowerBound < new.count ? new[added.lowerBound].start : now.end
             let previous = old[removed], current = new[added]
-            // Comments, verbatim, delimiters and alignment separators are immutable.
-            guard previous.contains(where: { $0.kind != .opaque }) || current.contains(where: { $0.kind != .opaque }) else { continue }
+            let next = new.indices.contains(added.lowerBound) ? new[added.lowerBound] : nil
+            let aligned = next?.alignmentStart != nil || current.contains { $0.alignmentStart != nil }
+                || previous.contains { $0.alignmentStart != nil }
+            guard aligned || previous.contains(where: { $0.kind != .opaque }) || current.contains(where: { $0.kind != .opaque }) else { continue }
             let line = added.lowerBound < new.count ? new[added.lowerBound].line
                 : now.bytes[..<at].reduce(0) { $0 + ($1 == 10 ? 1 : 0) }
             let lineStart = (now.bytes[..<at].lastIndex(of: 10) ?? -1) + 1
-            result += now.bytes[cursor..<at]
-            cursor = at
             let column = String(decoding: now.bytes[lineStart..<at], as: UTF8.self).utf16.count
             // The HEAD boundary stays fixed when a user adds an unrelated edit
             // earlier in the file. Keep later destinations and Sprig edits local.
@@ -86,8 +89,26 @@ struct SourceDiff {
             let marker = "\\LeafAt{\(destination)}"
             let paragraph = current.first?.isHeading == true ? "\\par" : ""
             let bar = "\(paragraph)\\LeafMark{\(destination)}"
+            if aligned && (coarse.contains(line) || current.isEmpty ||
+                           !current.allSatisfy(\.plainCell) || !previous.allSatisfy(\.plainCell)) {
+                let anchor = next?.alignmentStart ?? at
+                insertions.append((anchor, "\\LeafTableMark{\(destination)}"))
+                // The removal card can display source text directly. Never
+                // execute a deleted separator, rule or alignment in a box.
+                if previous.count == 1, current.count == 1, let first = previous.first, let next,
+                   first.kind == next.kind, first.kind == .display || first.kind == .math,
+                   let delta = Self.replacement(from: first.text, to: next.text) {
+                    // A matrix inside delimited math is one atomic token.
+                    // Quote just the cut, and never report an insertion as a cut.
+                    if delta.range.length > 0 { change.removed = (first.text as NSString).substring(with: delta.range) }
+                } else if let first = previous.first, let last = previous.last {
+                    change.removed = String(decoding: head.bytes[first.start..<last.end], as: UTF8.self)
+                }
+                changes.append(change)
+                continue
+            }
             if coarse.contains(line) {
-                result += bar.utf8
+                insertions.append((at, bar))
                 changes.append(change)
                 continue
             }
@@ -103,45 +124,52 @@ struct SourceDiff {
                 body += deletion
                 quote += token.comparisonText
             }
-            let nextKind = new.indices.contains(added.lowerBound) ? new[added.lowerBound].kind : nil
+            let nextKind = next?.kind
             if body.isEmpty && current.allSatisfy({ $0.kind == .opaque || $0.kind == .structural }) {
-                result += bar.utf8
+                insertions.append((at, bar))
                 changes.append(change)
                 continue
             }
             let display = current.first.flatMap(Self.displayDelimiters)
             if nextKind == .word || nextKind == .format || nextKind == .math {
-                result += #"\leavevmode"#.utf8
+                insertions.append((at, #"\leavevmode"#))
             }
-            if display == nil { result += marker.utf8 }
+            if display == nil { insertions.append((at, marker)) }
             if !body.isEmpty {
-                result += "\\LeafDel{\(destination)}{\(body)}".utf8
+                insertions.append((at, "\\LeafDel{\(destination)}{\(body)}"))
                 change.removed = quote
-                change.formula = previous.count == 1 && (previous.first?.kind == .display || previous.first?.kind == .alignment)
+                change.formula = previous.count == 1 && previous.first?.kind == .display
             }
             for token in current {
                 switch token.kind {
                 case .opaque, .structural: continue
                 default: break
                 }
-                result += now.bytes[cursor..<token.start]
                 let span = "\(destination).\(change.additionLines.count)"
                 change.additionLines.append(token.line)
                 let start = "\\LeafAt{\(span).s}", end = "\\LeafAt{\(span).e}"
                 if let (open, close) = Self.displayDelimiters(token) {
                     // A destination outside the display would land on the preceding line.
                     let pin = token.start == at ? marker : ""
-                    result += "\\LeafAdd{\(open)\(pin)\(start)".utf8
-                    result += token.bytes.dropFirst(open.utf8.count).dropLast(close.utf8.count)
-                    result += "\(end)\(close)}".utf8
+                    insertions.append((token.start, "\\LeafAdd{"))
+                    insertions.append((token.start + open.utf8.count, pin + start))
+                    insertions.append((token.end - close.utf8.count, end))
+                    insertions.append((token.end, "}"))
                 } else {
-                    result += "\(start)\\LeafAdd{".utf8
-                    result += token.bytes
-                    result += "}\(end)".utf8
+                    insertions.append((token.start, "\(start)\\LeafAdd{"))
+                    insertions.append((token.end, "}\(end)"))
                 }
-                cursor = token.end
             }
             changes.append(change)
+        }
+        var result = [UInt8]()
+        result.reserveCapacity(now.bytes.count + 1024)
+        if main { result += Self.preamble.utf8 }
+        var cursor = 0
+        for (offset, markup) in insertions.sorted(by: { $0.0 < $1.0 }) {
+            result += now.bytes[cursor..<offset]
+            result += markup.utf8
+            cursor = offset
         }
         result += now.bytes[cursor...]
         return Marked(text: String(decoding: result, as: UTF8.self), changes: changes, inputs: now.inputs)
@@ -153,7 +181,7 @@ struct SourceDiff {
         default: break
         }
         var value = token.comparisonText
-        if token.kind == .display || token.kind == .alignment {
+        if token.kind == .display {
             // Labels belong to the current equation only.
             value = value.replacingOccurrences(of: #"\\label\s*\{[^{}]*\}"#, with: "", options: .regularExpression)
         }
@@ -163,19 +191,6 @@ struct SourceDiff {
                   !["\\label", "\\input", "\\include", "\\write", "\\cite", "\\verb", "\\footnote",
                     "\\end{document}"].contains(where: value.contains) else { return nil }
             value = value.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
-        }
-        if token.kind == .alignment {
-            // Use an inner math environment so & and row breaks stay inside
-            // the saved box. Never replay counters, tags or page breaks.
-            guard !value.contains("\\tag"), !value.contains("\\intertext") else { return nil }
-            for env in ["align", "align*", "gather", "gather*"] {
-                let open = "\\begin{\(env)}", close = "\\end{\(env)}"
-                guard value.hasPrefix(open), value.hasSuffix(close) else { continue }
-                let inner = env.hasPrefix("align") ? "aligned" : "gathered"
-                let body = value.dropFirst(open.count).dropLast(close.count)
-                return "$\\begin{\(inner)}\(body)\\end{\(inner)}$"
-            }
-            return nil
         }
         if token.kind == .display {
             // Replaying the original environment could increment the equation counter.

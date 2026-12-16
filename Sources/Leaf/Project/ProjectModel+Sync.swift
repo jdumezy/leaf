@@ -34,7 +34,8 @@ extension ProjectModel {
         let location = "\(LeafLog.name(request.file)):\(request.line + 1):\(request.column + 1)"
         LeafLog.event("source→PDF input=\(location.debugDescription) source=\(origin.map { String(describing: $0) } ?? "none") " +
                       "display=\(displayedPDF?.generation ?? -1) method=\(result?.method ?? "unresolved") " +
-                      "page=\(result?.target.page ?? 0) found=\(result?.matched == true)")
+                      "page=\(result?.target.page ?? 0) resolved=\(result != nil) " +
+                      "targetLine=\((result?.line ?? -1) + 1) literalMatch=\(result?.matched == true)")
     }
 
     func resolveForward(_ request: RevealRequest, in view: VellumView, shown: DisplayedPDF) {

@@ -240,13 +240,14 @@ struct PDFPane: View {
                 .animation(.smooth(duration: 0.18), value: model.pdfFindShown)
                 .overlay(alignment: .bottomLeading) {
                     if case .fallback(let reason) = model.live.state, model.settings.liveCompile {
-                        Label("Live preview off", systemImage: "bolt.slash")
+                        Label("Live preview paused · \(reason)", systemImage: "bolt.slash")
+                            .lineLimit(2)
                             .font(.caption)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .glassEffect()
                             .help(model.live.canRetry
-                                  ? "The live preview stopped: \(reason). Leaf compiles when you pause typing or press ⌘S, and turns the live preview back on when a successful build produces a new PDF."
+                                  ? "The live preview stopped: \(reason). Leaf compiles when you pause typing or press ⌘S, and retries live preview after a successful build or a temporary pause."
                                   : "The live preview can’t be used for this document: \(reason). Leaf compiles when you pause typing or press ⌘S.")
                             .padding(14)
                     }

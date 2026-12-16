@@ -32,7 +32,7 @@ final class Sprig {
     static var displayLists: Bool { UserDefaults.standard.object(forKey: "SprigDisplayLists") as? Bool ?? true }
 
     var onFallback: ((_ outstandingEdit: Bool) -> Void)?
-    var onError: ((String, Int) -> Void)?
+    var onError: ((String, Int, String) -> Bool)?
     private(set) var state: State = .off
     private(set) var pageUpdate: PageUpdate?
     /// The newest complete live PDF (a private copy: the engine deletes its own files).
@@ -57,9 +57,11 @@ final class Sprig {
     private var newestGeneration = -1
     private var reloadsPending = 0
     private var completedGeneration = -1
+    // Nonstop TeX can emit partial pages, done and even idle continuations
+    // after an error. Only a fresh edit or reload can supersede that input.
+    private var rejectedGeneration: Int?
     private var serial = 0
     private var stopping = false
-    private var unexpectedExits = 0
     private var startTimeout: DispatchWorkItem?
     @ObservationIgnored var editTimeout: TimeInterval = 10
     @ObservationIgnored private var editID = 0
@@ -138,38 +140,56 @@ final class Sprig {
     func reset() {
         stop()
         state = .off
-        unexpectedExits = 0
+        retryAt = nil
+        retryScheduled = false
         permanent = false
         pausedForMemory = false
         failures = 0
     }
 
-    /// The fallback was temporary (memory, a broken preamble, the engine stopping): the live
-    /// preview tries again after a new successful typesetting, up to three times in a row.
     var canRetry: Bool {
-        if case .fallback = state { return !permanent && failures < 3 }
+        if case .fallback = state { return !permanent }
         return false
-    }
-
-    /// A build without errors finished: leave a temporary fallback so the next start can run.
-    func retryIfPossible(changed: Bool) {
-        guard canRetry, Date() > Self.pausedUntil, changed || pausedForMemory else { return }
-        pausedForMemory = false
-        state = .off
     }
 
     var memoryPaused: Bool { pausedForMemory || Date() <= Self.pausedUntil }
     private var pausedForMemory = false
     private var permanent = false
     private var failures = 0
-    /// A run that stayed live a while clears earlier failures: only quick repeats give up.
     private var liveSince: Date?
+    private var retryAt: Date?
+    private var retryScheduled = false
+
+    // A stall schedules its own restart. Other transient failures wait for a
+    // successful build, including an up-to-date or marked build. Preserve the
+    // deadline across focus changes and builds so neither bypasses backoff.
+    var retryDelay: TimeInterval? {
+        guard canRetry, retryScheduled, let retryAt else { return nil }
+        return max(0, max(Self.pausedUntil, retryAt).timeIntervalSinceNow)
+    }
+
+    func buildSucceeded() {
+        if canRetry { retryScheduled = true }
+    }
+
+    static func backoff(failures: Int) -> TimeInterval {
+        failures <= 1 ? 0 : min(60, pow(2, Double(failures - 1)))
+    }
 
     // MARK: Starting and stopping
 
     func start(root: URL, main: URL, choice: Compiler.EngineChoice, aux: URL, buffers: [URL: String], pages: Int) {
-        guard !isRunning, Date() > Self.pausedUntil else { return }
-        if case .fallback = state { return }
+        guard !isRunning else { return }
+        if Date() <= Self.pausedUntil {
+            if state == .off { fallBack("macOS is short of memory", counts: false) }
+            return
+        }
+        if case .fallback = state {
+            guard retryDelay == 0 else { return }
+            pausedForMemory = false
+            retryAt = nil
+            retryScheduled = false
+        }
         guard FileManager.default.isExecutableFile(atPath: helper.path) else {
             state = .fallback("the live engine is not part of this build")
             permanent = true
@@ -218,6 +238,7 @@ final class Sprig {
         pendingPages.removeAll()
         reloadsPending = 0
         completedGeneration = -1
+        rejectedGeneration = nil
         state = .starting
 
         var open: [String: Any] = [
@@ -231,7 +252,9 @@ final class Sprig {
             "idle_continue_ms": 400,
         ]
         if Self.displayLists { open["page_format"] = "dl" }
-        if session.trace != nil { open["verbose"] = true }
+        // Even when visible pages are suppressed, shipped events prove the
+        // head is making progress. Never extend a timeout for log chatter.
+        open["verbose"] = true
         if !buffers.isEmpty {
             open["buffers"] = Dictionary(uniqueKeysWithValues: buffers.map { ($0.key.path, $0.value) })
         }
@@ -239,7 +262,7 @@ final class Sprig {
 
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.state == .starting else { return }
-            self.fallBack("the live engine did not start in time")
+            self.fallBack("the live engine did not start in time", restart: true)
         }
         startTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
@@ -267,17 +290,19 @@ final class Sprig {
         if Self.active === self { Self.active = nil }
     }
 
-    func fallBack(_ reason: String, counts: Bool = true) {
+    func fallBack(_ reason: String, counts: Bool = true, restart: Bool = false) {
         LeafLog.event("live preview off: \(engineDescription): \(reason)")
         let outstandingEdit = editWatch != nil
         stop()
-        state = .fallback("\(engineDescription): \(reason)")
+        state = .fallback(reason)
         // Shell escape is refused on purpose and won't change by retrying.
         pausedForMemory = !counts
         permanent = reason.contains("shell escape")
         if let since = liveSince, Date().timeIntervalSince(since) > 120 { failures = 0 }
         liveSince = nil
         if counts { failures += 1 }
+        retryAt = Date().addingTimeInterval(Self.backoff(failures: failures))
+        retryScheduled = restart || (pausedForMemory && Date() <= Self.pausedUntil)
         onFallback?(outstandingEdit)
     }
 
@@ -286,16 +311,7 @@ final class Sprig {
         process = nil
         input = nil
         if Self.active === self { Self.active = nil }
-        unexpectedExits += 1
-        if unexpectedExits >= 2 {
-            unexpectedExits = 0
-            fallBack("the live engine stopped unexpectedly")
-        } else {
-            let outstandingEdit = editWatch != nil
-            stop()
-            state = .off   // the next build starts it again
-            onFallback?(outstandingEdit)
-        }
+        fallBack("the live engine stopped unexpectedly", restart: true)
     }
 
     // MARK: Requests
@@ -306,15 +322,20 @@ final class Sprig {
         lastEditAt = Date()
         cancelEditWatch()
         editID += 1
+        armWatch()
+        send(["edit": file.path, "edit_id": editID, "range": [range.location, range.length], "text": text])
+    }
+
+    private func armWatch() {
+        editWatch?.cancel()
         let timeout = DispatchWorkItem { [weak self, id = editID] in
-            guard let self, self.editID == id, self.isRunning else { return }
+            guard let self, self.editID == id, self.isRunning, let session = self.session else { return }
             let generation = self.expectedGeneration.map(String.init) ?? "unacknowledged"
-            LeafLog.event("live preview stalled: generation \(generation), edit \(id), \(LeafLog.name(file))")
-            self.fallBack("no preview for edit \(id) within \(self.editTimeout) seconds")
+            LeafLog.event("live preview stalled: generation \(generation), edit \(id), \(LeafLog.name(session.main))")
+            self.fallBack("no progress for \(self.editTimeout) seconds", restart: true)
         }
         editWatch = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + editTimeout, execute: timeout)
-        send(["edit": file.path, "edit_id": editID, "range": [range.location, range.length], "text": text])
     }
 
     private func cancelEditWatch() {
@@ -365,7 +386,7 @@ final class Sprig {
     // Reload has an explicit pipe barrier. Two consecutive roots can both
     // be generation one, and a late finisher can arrive after its full PDF.
     private func accepts(_ generation: Int) -> Bool {
-        guard state == .live, reloadsPending == 0, generation > completedGeneration,
+        guard state == .live, reloadsPending == 0, rejectedGeneration == nil, generation > completedGeneration,
               generation >= newestGeneration else { return false }
         if generation != newestGeneration { pendingPages.removeAll() }
         newestGeneration = generation
@@ -407,10 +428,29 @@ final class Sprig {
                   let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
             return SyncTeXIndex(data, main: session.main, cutPage: event["page"] as? Int)
         }
-        if let id = event["edited"] as? Int, let generation = event["gen"] as? Int {
+        if let generation = event["gen"] as? Int,
+           event["shipped"] != nil || event["snapshot"] != nil || event["head"] != nil || event["unchanged"] != nil {
+            DispatchQueue.main.async {
+                guard self.session === session, self.reloadsPending == 0,
+                      generation >= self.newestGeneration else { return }
+                if event["unchanged"] != nil {
+                    self.delivered(generation)
+                } else if let expected = self.expectedGeneration, generation >= expected {
+                    self.armWatch()
+                }
+            }
+        } else if let id = event["edited"] as? Int, let generation = event["gen"] as? Int {
             DispatchQueue.main.async {
                 guard self.session === session, self.editID == id else { return }
+                if let rejected = self.rejectedGeneration {
+                    guard generation > rejected else {
+                        self.cancelEditWatch()
+                        return
+                    }
+                    self.rejectedGeneration = nil
+                }
                 self.expectedGeneration = generation
+                self.armWatch()
                 if self.reloadsPending == 0 && self.deliveredGeneration >= generation { self.cancelEditWatch() }
             }
         } else if event["reloaded"] != nil {
@@ -421,9 +461,13 @@ final class Sprig {
                 self.reloadsPending = max(0, self.reloadsPending - 1)
                 self.newestGeneration = -1
                 self.completedGeneration = -1
+                self.rejectedGeneration = nil
                 self.deliveredGeneration = -1
                 // Reload carries every edit acknowledged before its pipe barrier.
-                if self.expectedGeneration != nil { self.expectedGeneration = 1 }
+                if self.editWatch == nil || self.expectedGeneration != nil {
+                    self.expectedGeneration = 1
+                    self.armWatch()
+                }
                 self.pendingPages.removeAll()
             }
         } else if event["opened"] != nil {
@@ -431,7 +475,12 @@ final class Sprig {
                 guard self.session === session else { return }
                 self.startTimeout?.cancel()
                 if self.state == .starting { self.state = .live; self.liveSince = Date() }
-                self.unexpectedExits = 0
+                // A restarted helper opens the latest buffers directly, so
+                // there is no separate edit acknowledgement to watch.
+                if self.editWatch == nil {
+                    self.expectedGeneration = 1
+                    self.armWatch()
+                }
                 if self.visiblePages != nil { self.send(["visible": Self.visibleRange(self.visiblePages)]) }
             }
         } else if let page = event["page"] as? Int, let generation = event["gen"] as? Int,
@@ -490,13 +539,20 @@ final class Sprig {
                     Self.removeLater(previous, after: 5)
                 }
             }
-        } else if event["error"] != nil {
+        } else if let message = event["error"] as? String {
             let generation = event["gen"] as? Int
             let file = event["file"] as? String ?? ""
             let line = event["line"] as? Int ?? 0
             DispatchQueue.main.async {
                 guard self.session === session, generation.map(self.accepts) ?? true else { return }
-                self.onError?(file, line)
+                let failed = generation ?? self.newestGeneration
+                if let expected = self.expectedGeneration, failed >= expected { self.cancelEditWatch() }
+                if self.onError?(file, line, message) == true {
+                    if generation == nil { self.cancelEditWatch() }
+                    self.rejectedGeneration = failed
+                    self.pendingPages.removeAll()
+                    self.pageUpdate = nil
+                }
             }
         } else if let reason = event["fallback"] as? String {
             DispatchQueue.main.async {

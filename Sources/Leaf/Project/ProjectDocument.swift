@@ -74,9 +74,17 @@ extension ProjectModel {
         }
         live.onFallback = { [weak self, weak document] outstandingEdit in
             guard let self, self.document === document else { return }
+            if let delay = self.live.retryDelay {
+                self.startLivePreview()
+                // Let the first restart take the latest buffers directly.
+                // Keep the build path available during longer pauses.
+                if delay == 0, self.live.isRunning || self.previewRetry != nil { return }
+            }
             self.previewStopped(outstandingEdit: outstandingEdit)
         }
-        live.onError = { [weak comparison] file, line in comparison?.liveError(file: file, line: line) }
+        live.onError = { [weak comparison] file, line, message in
+            comparison?.liveError(file: file, line: line, message: message) ?? false
+        }
         live.onFullPDF = { [weak self, weak document] in
             guard let self, self.document === document else { return }
             self.liveProducedPDF()

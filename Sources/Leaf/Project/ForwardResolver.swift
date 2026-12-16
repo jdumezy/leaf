@@ -29,7 +29,13 @@ struct ForwardSource {
     // changing the offsets of prose inside formatting commands.
     private static let token = try! NSRegularExpression(pattern: [
         #"\\(?:fontsize|rule)\s*\{[^}]*\}\s*\{[^}]*\}"#,
-        #"\\begin\s*\{(?:tabular\*?|array|column|minipage)\}(?:\[[^\]]*\])?\{[^}]*\}"#,
+        // A span count, rule range or column width often looks like a
+        // real number elsewhere on the page. Only probe the cell contents.
+        #"\\(?:multicolumn|multirow)\s*(?:\[[^\]]*\]\s*)?\{[^}]*\}\s*(?:\[[^\]]*\]\s*)?\{(?:[^{}]|\{[^{}]*\})*\}(?:\s*\[[^\]]*\])?"#,
+        #"\\(?:cline|cmidrule)\s*(?:\[[^\]]*\]\s*)?(?:\([^)]*\)\s*)?\{[^}]*\}"#,
+        #"\\\\\*?(?:\s*\[[^\]]*\])?"#,
+        #"\\begin\s*\{(?:tabular\*|tabularx)\}\s*\{[^}]*\}\s*(?:\[[^\]]*\]\s*)?\{(?:[^{}]|\{[^{}]*\})*\}"#,
+        #"\\begin\s*\{(?:tabular|longtable|array|column|minipage)\}\s*(?:\[[^\]]*\]\s*)?\{(?:[^{}]|\{[^{}]*\})*\}"#,
         #"\\(?:begin|end|label|input|include|[hv]space|subfile|includegraphics|chapterimage|bibliography(?:style)?|(?:[cC]|auto|eq|page)?ref|cite\w*|color|textcolor|href|inst)\*?\s*(?:\[[^\]]*\]\s*)*\{[^}]*\}(?:\[[^\]]*\])?"#,
         #"\\(?:[a-zA-Z@]+\*?(?:\[[^\]]*\])?|.)"#,
         #"\p{L}+|\p{N}+"#

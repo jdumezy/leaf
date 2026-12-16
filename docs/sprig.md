@@ -117,8 +117,13 @@ Options of `open` (all optional):
 An edit may include an integer `edit_id`.
 Sprig acknowledges the last edit in each batch with `{"edited": id, "gen": g}` before sending output for that batch.
 An edit that leaves TeX's input unchanged reuses the current generation.
-Leaf waits up to ten seconds after the latest edit for a usable page or complete PDF from that generation or a later one, including an idle continuation.
-If the helper stops responding, Leaf logs the stall and requests a build for the current preview mode.
+A usable page or complete PDF from that generation or a later one, including an idle continuation, satisfies the pending edit.
+Leaf watches for ten seconds of inactivity, extending the deadline on current head, snapshot and page shipment events.
+An unchanged page counts as a response.
+A stalled helper restarts with the latest document buffers, initially immediately and then after 2, 4, 8 and up to 60 seconds on repeated failures.
+During backoff, builds can still refresh the PDF.
+A successful normal or comparison build also permits a retry after a transient failure.
+Compare keeps the last good PDF and shows the TeX diagnostic until a corrected run succeeds.
 
 Read a page event's files together before the engine discards older generations.
 The `synctex` file is the uncompressed stream from the process that wrote that PDF.

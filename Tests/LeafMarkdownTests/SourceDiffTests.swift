@@ -95,9 +95,10 @@ final class SourceDiffTests: XCTestCase {
         XCTAssertEqual(changed.changes.count, 1)
         let alignment = #"\begin{align*}x &= y \\ z &= w\end{align*}"#
         let output = mark(alignment.replacingOccurrences(of: "y", with: "u"), alignment)
-        XCTAssertTrue(output.text.contains("\\LeafAdd{\(alignment)}"))
-        XCTAssertTrue(output.text.contains(#"\LeafDel{leaf.test.0}{$\begin{aligned}x &= u \\ z &= w\end{aligned}$}"#))
-        XCTAssertTrue(output.changes[0].formula)
+        XCTAssertTrue(output.text.hasSuffix(alignment))
+        XCTAssertTrue(output.text.hasPrefix(#"\LeafTableMark"#))
+        XCTAssertFalse(output.text.contains(#"\LeafDel"#))
+        XCTAssertNotNil(output.changes.first?.removed)
     }
 
     func testMainAndDeletedParagraph() {

@@ -30,7 +30,7 @@ extension ProjectModel {
         }
         guard compiler.state == .succeeded || compiler.pdfURL != nil else { return }
         if compiler.state == .succeeded {
-            live.retryIfPossible(changed: compiler.producedPDF || document.liveReferences != compiler.references)
+            live.buildSucceeded()
         }
         refreshEngineChoice(rebuild: false)
         startLivePreview()
@@ -94,14 +94,15 @@ extension ProjectModel {
             }
             return
         }
-        guard live.prepareToStart() else {
+        let delay = live.retryDelay ?? 0
+        guard delay <= 0, live.prepareToStart() else {
             let retry = DispatchWorkItem { [weak self, weak document] in
                 guard let self, self.document === document else { return }
                 self.startLivePreview()
                 if self.previewRetry == nil && !self.live.isRunning { self.comparison.fallback() }
             }
             previewRetry = retry
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: retry)
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, delay), execute: retry)
             return
         }
         document.liveReferences = compiler.references

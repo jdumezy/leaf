@@ -376,7 +376,13 @@ final class RemovalRow: NSView {
     func setLines(_ lines: [InkStack.Line]) {
         ink.lines = lines
         loading.isHidden = !lines.isEmpty
-        if lines.isEmpty && !entry.cuts.isEmpty { loading.stringValue = "Preview unavailable" }
+        if lines.isEmpty {
+            // Structural deletions cannot be typeset outside their alignment.
+            // Show their source while there is no crop, including live patches.
+            loading.stringValue = entry.passage.text
+            loading.toolTip = entry.passage.text
+            loading.lineBreakMode = .byTruncatingTail
+        }
         if entry.passage.formula, let line = lines.first {
             ink.preferredScale = min(3, 30 / line.size.height)
         }

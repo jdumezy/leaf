@@ -39,6 +39,43 @@ final class ForwardResolverTests: XCTestCase {
         XCTAssertNil(resolver.resolve(ForwardSource(other), line: 0, column: 0) { _, _ in nil })
     }
 
+    func testMapCheckSkipsGeneratedLabelsAndBibliography() {
+        let root = main.deletingLastPathComponent()
+        let rows = [("Correct prose", 1), ("Rescale", 2), ("Ciphertext", 2), ("Some label", 2),
+                    ("More labels", 2), ("Rotate", 2), ("Other prose", 3)]
+        let source = "Correct prose\n\\end{tikzpicture}\nOther prose"
+        let mixed = page(rows)
+        let check = PageMapCheck(mixed, root: root, main: main, buffers: [main: source])
+        XCTAssertEqual(check.sampled, 7)
+        XCTAssertEqual(check.mapped, 2)
+        XCTAssertEqual(check.matched, 2)
+        XCTAssertFalse(mixed.mapRejected)
+        let references = page(rows, file: "main.bbl")
+        let generated = PageMapCheck(references, root: root, main: main, buffers: [main: source])
+        XCTAssertEqual(generated.mapped, 0)
+        XCTAssertFalse(references.mapRejected)
+    }
+
+    func testSpanAndRuleArgumentsNeverTargetUnrelatedNumbers() throws {
+        let text = #"""
+        \begin{tabularx}{.8\linewidth}{lX}
+        \multicolumn{2}{c}{Normalizations} \\[2pt]
+        \cmidrule(lr){1-2}
+        \multirow[t]{2}{3cm}{Rescale} & Addition \\
+        \end{tabularx}
+        """#
+        let input = ForwardSource(text)
+        XCTAssertEqual(input.words.map(\.value), ["normalizations", "rescale", "addition"])
+        let pages = [page([("2", 1)]), page([("Normalizations", 2), ("Rescale Addition", 4)])]
+        let resolver = ForwardResolver(pages: pages, main: main, file: main)
+        for line in [1, 2, 3] {
+            let result = try XCTUnwrap(resolver.resolve(input, line: line, column: 11) { _, _ in nil })
+            XCTAssertEqual(result.target.page, 2)
+            XCTAssertEqual(result.matched, line != 2)
+            XCTAssertEqual(result.line, line == 2 ? 3 : line)
+        }
+    }
+
     func testCaretAndLiveChapterAcrossPages() throws {
         let text = "% comment\r\n🍃 First leaf then last leaf"
         let caret = ForwardSource.position(text, offset: text.utf16.count - 2)
