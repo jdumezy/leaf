@@ -39,6 +39,9 @@ enum Main {
                 if !ok {
                     FileHandle.standardError.write("leaf: cryptobib could not be downloaded; Leaf fetches it when it opens the project online\n".data(using: .utf8)!)
                 }
+                if ProjectLibrary.unhide(ProjectRegistry.key(dir), in: .standard) {
+                    ProjectLibrary.publishChanges(from: .standard)
+                }
                 print(dir.path)
                 exit(status)
             }
@@ -203,8 +206,8 @@ final class ProjectOpener {
 enum RecentProjects {
     private static let key = "recentProjects"
 
-    static var all: [URL] {
-        (UserDefaults.standard.stringArray(forKey: key) ?? [])
+    static func all(in defaults: UserDefaults) -> [URL] {
+        (defaults.stringArray(forKey: key) ?? [])
             .map { URL(fileURLWithPath: $0) }
             .filter { FileManager.default.fileExists(atPath: $0.path) && !isTemporary($0) }
     }
@@ -242,9 +245,10 @@ enum RecentProjects {
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
     }
 
-    static func remove(_ url: URL) {
-        var list = UserDefaults.standard.stringArray(forKey: key) ?? []
-        list.removeAll { $0 == url.path }
-        UserDefaults.standard.set(list, forKey: key)
+    static func remove(_ url: URL, from defaults: UserDefaults) {
+        let path = ProjectRegistry.key(url)
+        var list = defaults.stringArray(forKey: key) ?? []
+        list.removeAll { ProjectRegistry.key(URL(fileURLWithPath: $0)) == path }
+        defaults.set(list, forKey: key)
     }
 }

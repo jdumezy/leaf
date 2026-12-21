@@ -110,6 +110,7 @@ struct ProjectWindow: View {
                 guard window == nil else { return }
                 if ProjectRegistry.shared.claim(root, window: found) {
                     window = found
+                    ProjectLibrary.shared.remember(root)
                     ProjectOpener.shared.closeWelcome()
                     let model = ProjectRegistry.shared.model(for: root)
                     if found.isKeyWindow { ProjectRegistry.shared.bringForward(model) }

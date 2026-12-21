@@ -6,7 +6,16 @@ import Foundation
 /// folders stay where they are on disk.
 @Observable
 final class ProjectLibrary {
-    static let shared = ProjectLibrary()
+    static let shared: ProjectLibrary = {
+        let library = ProjectLibrary(defaults: .standard)
+        // `leaf add` (another process) changed the list: pick it up while Leaf is open.
+        DistributedNotificationCenter.default().addObserver(forName: changedNotification, object: nil, queue: .main) { [weak library] _ in
+            library?.reloadFromPreferences()
+        }
+        return library
+    }()
+
+    private static let hiddenProjectsKey = "hiddenProjects"
 
     struct Project: Identifiable, Hashable {
         var url: URL
@@ -26,9 +35,12 @@ final class ProjectLibrary {
     private(set) var displayNames: [String: String] = [:] // project path → name given in Leaf
     private(set) var projects: [Project] = []
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let isTemporary: (URL) -> Bool
 
-    private init() {
+    init(defaults: UserDefaults, isTemporary: @escaping (URL) -> Bool = RecentProjects.isTemporary) {
+        self.defaults = defaults
+        self.isTemporary = isTemporary
         folder = defaults.string(forKey: "projectsFolder").map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Documents/Leaf", isDirectory: true)   // created with the first project
@@ -36,10 +48,6 @@ final class ProjectLibrary {
         membership = defaults.dictionary(forKey: "projectGroupMembership") as? [String: String] ?? [:]
         displayNames = defaults.dictionary(forKey: "projectDisplayNames") as? [String: String] ?? [:]
         refresh()
-        // `leaf add` (another process) changed the list: pick it up while Leaf is open.
-        DistributedNotificationCenter.default().addObserver(forName: Self.changedNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.reloadFromPreferences()
-        }
     }
 
     static let changedNotification = Notification.Name("io.github.jdumezy.leaf.libraryChanged")
@@ -79,10 +87,14 @@ final class ProjectLibrary {
             if !library.groups.contains(group) { _ = library.addGroup(group) }
             library.move(url, to: group)
         }
-        library.defaults.synchronize()
-        DistributedNotificationCenter.default().postNotificationName(changedNotification, object: nil, deliverImmediately: true)
+        publishChanges(from: library.defaults)
         print("Added \(url.path) to Leaf\(group.map { " (group \($0))" } ?? "")")
         return 0
+    }
+
+    static func publishChanges(from defaults: UserDefaults) {
+        defaults.synchronize()
+        DistributedNotificationCenter.default().postNotificationName(changedNotification, object: nil, deliverImmediately: true)
     }
 
     func setFolder(_ url: URL) {
@@ -94,16 +106,20 @@ final class ProjectLibrary {
     /// Rescans the projects folder (one level: each subfolder holding a .tex file) and the recents.
     func refresh() {
         let fm = FileManager.default
+        let hidden = Self.hiddenProjectPaths(in: defaults)
         var urls = Set((defaults.stringArray(forKey: "libraryProjects") ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) })
-        urls.formUnion(RecentProjects.all.map(\.standardizedFileURL))
+        urls.formUnion(RecentProjects.all(in: defaults).map(\.standardizedFileURL))
         if let folder, let children = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey],
                                                                   options: [.skipsHiddenFiles]) {
             for child in children where (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                if Self.newestTeX(in: child) != nil { urls.insert(child.standardizedFileURL) }
+                if hidden.isEmpty || !hidden.contains(ProjectRegistry.key(child)),
+                   Self.newestTeX(in: child) != nil {
+                    urls.insert(child.standardizedFileURL)
+                }
             }
         }
         projects = urls
-            .filter { fm.fileExists(atPath: $0.path) }
+            .filter { fm.fileExists(atPath: $0.path) && (hidden.isEmpty || !hidden.contains(ProjectRegistry.key($0))) }
             .map { Project(url: $0, modified: Self.newestTeX(in: $0) ?? .distantPast, title: Self.documentTitle(in: $0),
                            customName: displayNames[$0.path]) }
             .sorted { $0.modified > $1.modified }
@@ -205,33 +221,49 @@ final class ProjectLibrary {
         return newest
     }
 
+    static func hiddenProjectPaths(in defaults: UserDefaults) -> Set<String> {
+        Set(defaults.stringArray(forKey: hiddenProjectsKey) ?? [])
+    }
+
+    @discardableResult
+    static func unhide(_ path: String, in defaults: UserDefaults) -> Bool {
+        var hidden = hiddenProjectPaths(in: defaults)
+        guard hidden.remove(path) != nil else { return false }
+        defaults.set(hidden.sorted(), forKey: hiddenProjectsKey)
+        return true
+    }
+
     /// Projects opened from anywhere stay in the library until removed from it.
     func remember(_ url: URL) {
-        guard !RecentProjects.isTemporary(url) else { return }
+        let path = ProjectRegistry.key(url)
+        let wasHidden = Self.unhide(path, in: defaults)
         var list = defaults.stringArray(forKey: "libraryProjects") ?? []
-        let path = url.standardizedFileURL.path
-        guard !list.contains(path) else { return }
-        list.append(path)
-        defaults.set(list, forKey: "libraryProjects")
-        refresh()
+        if !isTemporary(url), !list.contains(path) {
+            list.append(path)
+            defaults.set(list, forKey: "libraryProjects")
+            refresh()
+        } else if wasHidden {
+            refresh()
+        }
     }
 
-    /// Removes a project from the list (the folder itself is not touched). Projects inside the
-    /// projects folder always show; use Move to Trash for those.
-    func forget(_ url: URL) {
-        let path = url.standardizedFileURL.path
-        defaults.set((defaults.stringArray(forKey: "libraryProjects") ?? []).filter { $0 != path }, forKey: "libraryProjects")
-        RecentProjects.remove(url)
-        membership[path] = nil
+    /// Removes the project's library metadata while leaving its folder on disk.
+    func forget(_ url: URL, hide: Bool = true) {
+        let path = ProjectRegistry.key(url)
+        if hide {
+            var hidden = Self.hiddenProjectPaths(in: defaults)
+            hidden.insert(path)
+            defaults.set(hidden.sorted(), forKey: Self.hiddenProjectsKey)
+        }
+        let list = defaults.stringArray(forKey: "libraryProjects") ?? []
+        defaults.set(list.filter { ProjectRegistry.key(URL(fileURLWithPath: $0)) != path }, forKey: "libraryProjects")
+        RecentProjects.remove(url, from: defaults)
+        ProjectSession.remove(url, from: defaults)
+        membership[url.standardizedFileURL.path] = nil
         saveGroups()
-        displayNames[path] = nil
+        displayNames[url.standardizedFileURL.path] = nil
         defaults.set(displayNames, forKey: "projectDisplayNames")
         refresh()
-    }
-
-    func isInProjectsFolder(_ url: URL) -> Bool {
-        guard let folder else { return false }
-        return url.standardizedFileURL.deletingLastPathComponent().path == folder.path
     }
 
     // MARK: Groups
@@ -301,6 +333,7 @@ final class ProjectLibrary {
         let dir = folder.appendingPathComponent(trimmed, isDirectory: true)
         guard !FileManager.default.fileExists(atPath: dir.path) else { throw CreateError.exists(trimmed) }
         try template.instantiate(at: dir, initGit: initGit, onCryptobib: onCryptobib)
+        Self.unhide(ProjectRegistry.key(dir), in: defaults)
         if let group { membership[dir.standardizedFileURL.path] = group; saveGroups() }
         refresh()
         return dir

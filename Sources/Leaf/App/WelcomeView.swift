@@ -138,7 +138,7 @@ struct WelcomeView: View {
             Button("Move to Trash", role: .destructive) {
                 if let url = trashTarget {
                     NSWorkspace.shared.recycle([url]) { _, _ in
-                        DispatchQueue.main.async { library.forget(url) }
+                        DispatchQueue.main.async { library.forget(url, hide: false) }
                     }
                 }
                 trashTarget = nil
@@ -200,9 +200,7 @@ struct WelcomeView: View {
                         }
                         Divider()
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([project.url]) }
-                        if !library.isInProjectsFolder(project.url) {
-                            Button("Remove from List") { library.forget(project.url) }
-                        }
+                        Button("Remove from Leaf") { library.forget(project.url) }
                         Button("Move to Trash…", role: .destructive) { trashTarget = project.url }
                     }
             }
