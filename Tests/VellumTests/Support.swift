@@ -72,10 +72,14 @@ enum Fixtures {
         }
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("vellum-fixtures-" + String(hash, radix: 16))
-        if !FileManager.default.fileExists(atPath: dir.path) {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            for file in files {
-                try FileManager.default.copyItem(at: file, to: dir.appendingPathComponent(file.lastPathComponent))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // macOS purges old files from the temporary folder but can leave the folder itself,
+        // so restore any source that went missing; a stale PDF without its marker is rebuilt.
+        for file in files {
+            let copy = dir.appendingPathComponent(file.lastPathComponent)
+            if !FileManager.default.fileExists(atPath: copy.path) {
+                try FileManager.default.copyItem(at: file, to: copy)
+                try? FileManager.default.removeItem(at: copy.deletingPathExtension().appendingPathExtension("done"))
             }
         }
         return dir
