@@ -14,6 +14,7 @@ struct ShortcutsView: View {
             Item(keys: "⌘N", action: "New file"),
             Item(keys: "⇧⌘N", action: "New folder"),
             Item(keys: "⌘S", action: "Save and compile"),
+            Item(keys: "⇧⌘S", action: "Save PDF as"),
             Item(keys: "⌘W", action: "Close tab"),
             Item(keys: "⇧⌘[  ⇧⌘]", action: "Previous / next tab"),
         ]),

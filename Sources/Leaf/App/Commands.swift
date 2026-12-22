@@ -40,6 +40,9 @@ struct LeafCommands: Commands {
                 .disabled(project == nil)
         }
         CommandGroup(replacing: .importExport) {
+            Button("Save PDF As…") { project?.showSavePDFPanel() }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(project?.canSavePDF != true)
             Button("Export for Submission…") { project?.showExport = true }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(project == nil)

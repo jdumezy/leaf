@@ -30,12 +30,13 @@ enum Toolchain {
 /// disappears before the process delivers its termination callback.
 final class BuildLog {
     enum Outcome: String { case finished, failed, cancelled, superseded }
+    let id = String(UUID().uuidString.prefix(8))
     private let tag: String
     private let start = Date()
     private var write: ((String) -> Void)?
 
     init(main: URL, path: String, write: @escaping (String) -> Void = { LeafLog.event($0) }) {
-        tag = "\(LeafLog.name(main)) id=\(UUID().uuidString.prefix(8))"
+        tag = "\(LeafLog.name(main)) id=\(id)"
         self.write = write
         write("build started: \(tag) \(path)")
     }
@@ -70,6 +71,24 @@ final class Compiler {
     private(set) var pdfGeneration = 0
     private(set) var syncMap: SyncTeX.Map?
     private var pdfDate: Date?
+    struct PDFArtifact {
+        let url: URL
+        let buildID: String
+    }
+
+    private struct SuccessfulPDF {
+        let artifact: PDFArtifact
+        let startedAt: Date
+        let choice: EngineChoice
+        let inputs: Set<URL>
+    }
+
+    private var lastPDF: PDFArtifact?
+    private var lastPDFDate: Date?
+    private var successfulPDF: SuccessfulPDF?
+    @ObservationIgnored private var pdfBuild: ((State, PDFArtifact?) -> Void)?
+    private var pdfBuildStarted = false
+    var isBuildingPDF: Bool { pdfBuild != nil }
     private(set) var producedPDF = false
     private(set) var lastCommand = ""
     private(set) var lastExitCode: Int32 = 0
@@ -84,6 +103,7 @@ final class Compiler {
     private var rerunRequested = false
     /// A clean rebuild was asked for while compiling: the restart must be clean too.
     private var rerunClean = false
+    private var rerunAutomatic = false
     private var currentIsAutomatic = false
     /// Whether the diagnostics shown come from a live (automatic) compile rather than Run / ⌘S.
     private(set) var diagnosticsAreAutomatic = false
@@ -196,10 +216,88 @@ final class Compiler {
         ]
     }
 
+    func currentPDF(main: URL, inputs: Set<URL>) -> PDFArtifact? {
+        guard !isRunning, state == .succeeded, let success = successfulPDF,
+              success.choice == choice(for: main), success.artifact.url == pdfURL,
+              FileManager.default.fileExists(atPath: success.artifact.url.path) else { return nil }
+        let current = inputs.union(success.inputs).allSatisfy { file in
+            let url = URL(fileURLWithPath: file.path)
+            guard let dates = try? url.resourceValues(forKeys: [.contentModificationDateKey, .attributeModificationDateKey]),
+                  let modified = dates.contentModificationDate else {
+                return false
+            }
+            return modified <= success.startedAt && (dates.attributeModificationDate ?? modified) <= success.startedAt
+        }
+        return current ? success.artifact : nil
+    }
+
+    var recordedPDFInputs: Set<URL> { successfulPDF?.inputs ?? [] }
+
+    /// The recorder also sees inputs reached through macros, styles and graphics.
+    private func recordedInputs(job: String, main: URL) -> Set<URL> {
+        let recorder = buildDirectory.appendingPathComponent(job + ".fls")
+        let lines = ((try? String(contentsOf: recorder, encoding: .utf8)) ?? "").split(whereSeparator: \.isNewline)
+        let directory = main.deletingLastPathComponent()
+        func path(_ line: Substring) -> URL {
+            URL(fileURLWithPath: String(line.dropFirst(line.hasPrefix("INPUT ") ? 6 : 7)),
+                relativeTo: directory).standardizedFileURL
+        }
+        let outputs = Set(lines.lazy.filter { $0.hasPrefix("OUTPUT ") }.map(path))
+        let inputs = Set(lines.lazy.filter { $0.hasPrefix("INPUT ") }.map(path)).subtracting(outputs)
+        let rc = ["latexmkrc", ".latexmkrc"].map { directory.appendingPathComponent($0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        return Set(inputs.filter { $0.path.hasPrefix(root.path + "/") }).union(rc).union([main])
+    }
+
+    /// Own the next normal build through completion, before another run can change its PDF.
+    func runForPDF(completion: @escaping (State, PDFArtifact?) -> Void) {
+        pdfBuild = completion
+        if process != nil {
+            cancelled = false
+            stop(markStopped: false)
+        } else {
+            startPDFBuild()
+        }
+    }
+
+    private func startPDFBuild() {
+        pdfBuildStarted = true
+        launch(clean: false, automatic: false)
+    }
+
+    private func completePDFBuild() {
+        guard let complete = pdfBuild else { return }
+        pdfBuild = nil
+        pdfBuildStarted = false
+        let cachedPDF = mainFile.map { PDFArtifact(url: outputPDF(for: $0), buildID: "unrecorded") }
+        let candidate = lastPDF ?? (state == .failed ? cachedPDF : nil)
+        complete(state, candidate.flatMap { FileManager.default.fileExists(atPath: $0.url.path) ? $0 : nil })
+        rerunIfRequested()
+    }
+
+    private func rerunIfRequested() {
+        guard rerunRequested else { return }
+        rerunRequested = false
+        let clean = rerunClean
+        rerunClean = false
+        run(clean: clean, automatic: rerunAutomatic && !clean)
+    }
+
     /// `automatic` marks recompiles triggered by typing: if one ends in errors, the last good PDF
     /// stays on screen instead of flashing a broken one (a manual Run always shows what was produced).
     func run(clean: Bool, automatic: Bool = false) {
         if comparisonRun?() == true { return }
+        if process != nil {
+            rerunRequested = true
+            rerunClean = rerunClean || clean
+            rerunAutomatic = automatic
+            if !isBuildingPDF { stop(markStopped: false) }
+            return
+        }
+        launch(clean: clean, automatic: automatic)
+    }
+
+    private func launch(clean: Bool, automatic: Bool) {
         let hitch = HitchLog.begin()
         defer { HitchLog.end(hitch, "compile kickoff") }
         currentIsAutomatic = automatic
@@ -207,13 +305,7 @@ final class Compiler {
             diagnostics = [Diagnostic(severity: .error, file: nil, line: nil,
                                       message: "No main file: no .tex file with \\documentclass was found.")]
             state = .failed
-            return
-        }
-        if process != nil {
-            // Already compiling: restart once it stops so the newest text is compiled.
-            rerunRequested = true
-            rerunClean = rerunClean || clean
-            stop(markStopped: false)
+            completePDFBuild()
             return
         }
         try? FileManager.default.createDirectory(at: buildDirectory, withIntermediateDirectories: true)
@@ -228,8 +320,9 @@ final class Compiler {
 
     private func start(args: [String], main: URL) {
         let latexmk = Toolchain.which("latexmk")?.path ?? "/Library/TeX/texbin/latexmk"
+        let engineChoice = choice(for: main)
         cancelled = false
-        buildLog = BuildLog(main: main, path: "latexmk \(choice(for: main).description) automatic=\(currentIsAutomatic) clean=\(args.contains("-g"))")
+        buildLog = BuildLog(main: main, path: "latexmk \(engineChoice.description) automatic=\(currentIsAutomatic) clean=\(args.contains("-g"))")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: latexmk)
         p.arguments = args
@@ -261,7 +354,8 @@ final class Compiler {
             let reason = proc.terminationReason
             let references = References(in: directory)
             DispatchQueue.main.async {
-                self?.finish(references: references, status: status, reason: reason, output: output, main: main)
+                self?.finish(references: references, status: status, reason: reason, output: output,
+                             main: main, choice: engineChoice)
             }
         }
         do {
@@ -274,25 +368,30 @@ final class Compiler {
             state = .failed
             diagnostics = [Diagnostic(severity: .error, file: nil, line: nil,
                                       message: "Could not start latexmk: \(error.localizedDescription)")]
+            completePDFBuild()
         }
     }
 
-    private func finish(references: References, status: Int32, reason: Process.TerminationReason, output: String, main: URL) {
+    private func finish(references: References, status: Int32, reason: Process.TerminationReason,
+                        output: String, main: URL, choice: EngineChoice) {
         process = nil
         lastDuration = Date().timeIntervalSince(startedAt)
         lastExitCode = status
         toolOutput = output
-        if rerunRequested {
+        if isBuildingPDF && !pdfBuildStarted && !cancelled {
             buildLog?.end(.superseded)
-            rerunRequested = false
-            let clean = rerunClean
-            rerunClean = false
-            run(clean: clean, automatic: currentIsAutomatic && !clean)
+            startPDFBuild()
+            return
+        }
+        if rerunRequested && !isBuildingPDF {
+            buildLog?.end(.superseded)
+            rerunIfRequested()
             return
         }
         if cancelled || reason == .uncaughtSignal {
             buildLog?.end(.cancelled)
             state = .stopped
+            completePDFBuild()
             return
         }
         let job = main.deletingPathExtension().lastPathComponent
@@ -310,23 +409,37 @@ final class Compiler {
         }
         if status == 0 { self.references = references }
         diagnosticsAreAutomatic = currentIsAutomatic
-        let pdf = buildDirectory.appendingPathComponent(job + ".pdf")
+        let pdf = outputPDF(for: main)
         let keepPrevious = currentIsAutomatic && errorCount > 0 && pdfURL != nil
         producedPDF = false
-        if !keepPrevious, FileManager.default.fileExists(atPath: pdf.path) {
-            let modified = try? pdf.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-            producedPDF = pdfURL != pdf || modified == nil || modified != pdfDate
-            pdfURL = pdf
-            pdfDate = modified
-            if producedPDF {
-                pdfGeneration += 1
-                syncMap = status == 0 ? SyncTeX.Map(pdf: pdf) : nil
-            }
-        }
         state = (status == 0 && errorCount == 0) ? .succeeded : .failed
+        if FileManager.default.fileExists(atPath: pdf.path), let id = buildLog?.id {
+            let modified = try? pdf.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            if !keepPrevious {
+                producedPDF = pdfURL != pdf || modified == nil || modified != pdfDate
+                pdfURL = pdf
+                pdfDate = modified
+                if producedPDF {
+                    pdfGeneration += 1
+                    syncMap = status == 0 ? SyncTeX.Map(pdf: pdf) : nil
+                }
+            }
+            if state == .succeeded || lastPDF?.url != pdf || modified != lastPDFDate {
+                lastPDF = PDFArtifact(url: pdf, buildID: id)
+                lastPDFDate = modified
+            }
+            if state == .succeeded, let lastPDF {
+                successfulPDF = SuccessfulPDF(artifact: lastPDF, startedAt: startedAt, choice: choice,
+                                               inputs: recordedInputs(job: job, main: main))
+            }
+        } else {
+            lastPDF = nil
+            lastPDFDate = nil
+        }
         buildLog?.end(state == .succeeded ? .finished : .failed,
                       " exit=\(status) errors=\(errorCount) warnings=\(warningCount) pdf=\(pdfGeneration)")
         onFinish?()
+        completePDFBuild()
     }
 
     func stop(markStopped: Bool = true) {
@@ -366,6 +479,10 @@ final class Compiler {
     }
 
     private func relativePath(of url: URL) -> String { url.lastPathComponent }
+
+    private func outputPDF(for main: URL) -> URL {
+        buildDirectory.appendingPathComponent(main.deletingPathExtension().lastPathComponent + ".pdf")
+    }
 }
 
 private final class OutputBox: @unchecked Sendable {

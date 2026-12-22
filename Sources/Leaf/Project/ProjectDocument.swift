@@ -156,6 +156,7 @@ extension ProjectModel {
     }
 
     func closeProject() {
+        if let pdfSave { finishPDFSave(pdfSave, "window closed") }
         previewAllowed = false
         cancelAutosave()
         previewRetry?.cancel()

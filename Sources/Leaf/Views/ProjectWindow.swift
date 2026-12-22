@@ -268,6 +268,11 @@ private struct ProjectToolbar: ToolbarContent {
                 }
                 .help(dark ? "Show pages in light colours" : "Show pages in dark colours")
                 .accessibilityLabel(dark ? "Dark pages on" : "Dark pages off")
+                Button { model.showSavePDFPanel() } label: {
+                    Label("Save PDF…", systemImage: "square.and.arrow.down")
+                }
+                .disabled(!model.canSavePDF)
+                .help("Save the active document’s PDF")
             }
         }
 

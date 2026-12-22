@@ -119,6 +119,7 @@ final class ProjectModel {
     // user chooses a different default for the next open.
     var initialDefault: URL?
     var document: ProjectDocument
+    var pdfSave: PDFSave?
     @ObservationIgnored var inactive: [URL: ProjectDocument] = [:]
     @ObservationIgnored var recentDocuments: [URL] = []
     @ObservationIgnored var restoringTabs = true
@@ -355,12 +356,16 @@ final class ProjectModel {
                       "path=\(route.path) reason=\(route.reason) compare=\(comparison.active)")
         idleCompileWork?.cancel()
         idleCompileWork = nil
+        scheduleSourceAutosave()
+        scheduleAnalysis()
+    }
+
+    func scheduleSourceAutosave() {
         cancelAutosave()
         let revision = saveRevision
         let work = DispatchWorkItem { [weak self] in self?.autosaveSources(revision: revision) }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
-        scheduleAnalysis()
     }
 
     private func requestBuild(for file: URL) {
@@ -391,6 +396,12 @@ final class ProjectModel {
     /// A pause can span edits in several tabs. A reload, tab close, or save
     /// before the deadline can leave no dirty buffers but still needs a PDF.
     private func autosaveSources(revision: Int) {
+        // Give every pass of the requested latexmk build the same editor text.
+        if let pdfSave, pdfSave.document.compiler.isBuildingPDF {
+            pdfSave.deferredAutosave = true
+            saveWork = nil
+            return
+        }
         let dirty = buffers.values.filter { !$0.isMarkdown && $0.isDirty && !$0.hasConflict }
         var remaining = dirty.count
         func complete() {
@@ -437,14 +448,18 @@ final class ProjectModel {
             buffer.save()
             return
         }
-        editedLines = [:]
-        holdWork?.cancel()
-        holdRevision += 1
+        clearDiagnosticHolds()
         saveAll()
         idleCompileWork?.cancel()
         idleCompileWork = nil
         document.needsBuild = false
         compiler.run(clean: clean)
+    }
+
+    func clearDiagnosticHolds() {
+        editedLines = [:]
+        holdWork?.cancel()
+        holdRevision += 1
     }
 
     // MARK: Outline, macros, lint
