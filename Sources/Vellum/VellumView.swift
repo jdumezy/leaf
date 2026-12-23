@@ -131,8 +131,11 @@ public final class VellumView: NSView {
     private var modelDocument: VellumDocument?   // modelQueue only
     private var modelReading = false             // modelQueue only
     private var modelFonts = FontTable.empty     // modelQueue only
-    /// The last image rendered here for each live page, the base of partial redraws.
+    /// The last image rendered here for each live page, the base of partial redraws; the latest
+    /// ones only, and none once the window is hidden.
     private var modelImages: [Int: (RenderKey, RenderedImage)] = [:]  // modelQueue only
+    private var modelImageOrder: [Int] = []                           // modelQueue only, oldest first
+    private static let modelImageBudget = 128 << 20
 
     // State of the other parts (see the extensions in VellumView+*.swift).
     var reportedVisible: ClosedRange<Int>?
@@ -141,6 +144,41 @@ public final class VellumView: NSView {
     var lastWidth: CGFloat = -1
     var lastZoomChange: CFTimeInterval = 0
     var settleWork: DispatchWorkItem?
+    // Sharing memory with the other windows (RenderBudget).
+    private(set) var budget: RenderBudget?
+    var onScreen = true
+    var lastOnScreen: CFTimeInterval = 0
+    var hideWork: DispatchWorkItem?
+    var detail = RenderBudget.Detail.full {
+        didSet {
+            guard detail != oldValue else { return }
+            if detail != .full { modelQueue.async { [weak self] in self?.dropModelImages() } }
+            updateRenders()
+        }
+    }
+
+    /// Joins (or with nil leaves) the windows sharing `new`.
+    func share(_ new: RenderBudget?) {
+        guard new !== budget else { return }
+        budget?.remove(self)
+        budget = new
+        new?.add(self)
+    }
+
+    private func dropModelImages() {
+        modelImages.removeAll()
+        modelImageOrder.removeAll()
+    }
+
+    private func keepModelImage(_ image: RenderedImage, for key: RenderKey, page index: Int) {
+        modelImages[index] = (key, image)
+        modelImageOrder.removeAll { $0 == index }
+        modelImageOrder.append(index)
+        var bytes = modelImages.values.reduce(0) { $0 + $1.1.bytes }
+        while bytes > Self.modelImageBudget, modelImageOrder.count > 1 {
+            bytes -= modelImages.removeValue(forKey: modelImageOrder.removeFirst())?.1.bytes ?? 0
+        }
+    }
     var selectionAnchor: Caret?
     var selectionHead: Caret?
 
@@ -226,7 +264,7 @@ public final class VellumView: NSView {
             }
         }
         modelDocument = doc
-        modelImages.removeAll()
+        dropModelImages()
         let display = displayPages(doc, reading: modelReading)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -283,7 +321,7 @@ public final class VellumView: NSView {
         // The size the page has on screen now, so it can be rendered right away.
         let index = page - 1
         var target: (width: Int, height: Int, size: CGSize)?
-        if !readingMode, pages.indices.contains(index) {
+        if !readingMode, pages.indices.contains(index), wantsFullSize(index) {
             let f = columns.frames[index]
             target = (Int((f.width * backing).rounded()), Int((f.height * backing).rounded()), pages[index].geometry.size)
         }
@@ -337,7 +375,7 @@ public final class VellumView: NSView {
                 }
                 if let image {
                     prerendered = (key, image)
-                    self.modelImages[index] = (key, image)
+                    self.keepModelImage(image, for: key, page: index)
                 }
             }
             let t1 = CACurrentMediaTime()
@@ -367,7 +405,7 @@ public final class VellumView: NSView {
         modelQueue.async { [weak self] in
             guard let self else { return }
             self.modelReading = on
-            self.modelImages.removeAll()
+            self.dropModelImages()
             guard let doc = self.modelDocument else { return }
             let display = self.displayPages(doc, reading: on)
             DispatchQueue.main.async { self.install(doc, display: display, keepPosition: true, refit: true, modeChange: true) }
@@ -461,19 +499,25 @@ public final class VellumView: NSView {
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         if let window {
             NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: window)
             clearSelection()
         }
         super.viewWillMove(toWindow: newWindow)
         if let newWindow {
             NotificationCenter.default.addObserver(self, selector: #selector(windowResigned),
                                                    name: NSWindow.didResignKeyNotification, object: newWindow)
+            NotificationCenter.default.addObserver(self, selector: #selector(windowOcclusionChanged),
+                                                   name: NSWindow.didChangeOcclusionStateNotification, object: newWindow)
         }
     }
 
     @objc private func windowResigned() { clearSelection() }
+    @objc private func windowOcclusionChanged() { visibilityChanged() }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        share(window == nil ? nil : .shared)
+        visibilityChanged()
         relayout()
         updateRenders()
     }

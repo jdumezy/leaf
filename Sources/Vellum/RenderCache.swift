@@ -24,7 +24,7 @@ public struct RenderKey: Hashable, Sendable {
 
 /// Rendered images by key, least recently used first out, within a byte budget.
 public final class RenderCache {
-    public var budget: Int
+    public var budget: Int { didSet { evict() } }
     public private(set) var bytes = 0
     private var entries: [RenderKey: (image: RenderedImage, used: UInt64)] = [:]
     private var clock: UInt64 = 0

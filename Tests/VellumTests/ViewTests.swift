@@ -155,6 +155,53 @@ final class ViewTests: XCTestCase {
         check("wide again")
     }
 
+    /// Eight documents open at once: the windows share one budget. Hidden ones keep the page they
+    /// show sharp, the longest unseen fall back to small images, and any is sharp once it is back.
+    func testManyWindowsShareTheBudget() throws {
+        let data = Fixtures.makePDF(pages: (0..<45).map { [("Page \($0)", CGPoint(x: 72, y: 700))] })
+        let budget = RenderBudget(total: 512 << 20)
+        let views = (0..<8).map { _ in makeView(width: 1650) }
+        func sharp(_ view: VellumView) -> Bool {
+            view.columns.pages(in: view.visibleArea).allSatisfy { view.shownKey($0) == view.fullKeys($0, visible: nil)[0] }
+        }
+        func settle() {
+            RunLoop.main.run(until: Date().addingTimeInterval(VellumView.settleDelay * 2))   // the zoom's last update
+            spin { views.allSatisfy { $0.isRenderingIdle && !$0.isSettling } }
+        }
+        for view in views {
+            view.share(budget)
+            loadSync(view, data)
+            view.scroll(to: CGPoint(x: 0, y: view.pageFrames[20].minY))
+            view.updateRenders()
+        }
+        for view in views.dropLast() { view.setOnScreen(false) }
+        budget.update()
+        settle()
+        XCTAssertTrue(sharp(views[7]))
+        XCTAssertEqual(views[7].cache.budget, RenderBudget.most)
+        XCTAssertTrue(sharp(views[6]), "the window seen last stays sharp")
+        XCTAssertEqual(views[6].detail, .screen)
+        XCTAssertEqual(views[0].detail, .small)
+        XCTAssertNotNil(views[0].layerContents(20))
+        XCTAssertLessThanOrEqual(views.reduce(0) { $0 + $1.cache.bytes }, 550 << 20)
+        // Back on screen: sharp again, and never blank on the way.
+        views[0].onSwap = { [unowned view = views[0]] i in XCTAssertNotNil(view.layerContents(i)) }
+        views[0].setOnScreen(true)
+        XCTAssertNotNil(views[0].layerContents(20))
+        settle()
+        XCTAssertTrue(sharp(views[0]))
+        XCTAssertTrue(sharp(views[7]))
+        // Short of memory: hidden windows keep small images only.
+        budget.isShortOfMemory = true
+        settle()
+        XCTAssertTrue(views[1...6].allSatisfy { $0.detail == .small })
+        XCTAssertTrue(sharp(views[7]))
+        budget.isShortOfMemory = false
+        settle()
+        XCTAssertEqual(views[6].detail, .screen)
+        withExtendedLifetime(views) {}
+    }
+
     func testDarkToggleSwapsCompleteImages() throws {
         let (view, _) = try loaded(Fixtures.article)
         waitSharp(view, pages: [0, 1])

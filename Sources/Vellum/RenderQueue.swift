@@ -1,17 +1,19 @@
 import Foundation
 
 /// Background rendering: jobs run on a few worker threads in priority order; jobs nobody wants
-/// any more are dropped before they start. Completions arrive on the main thread.
+/// any more are dropped before they start. Completions arrive on the main thread. All windows
+/// share the threads, so what is on screen is drawn before what is hidden.
 final class RenderQueue {
-    private let queue: OperationQueue
-    private var pending: [RenderKey: Operation] = [:]
-
-    init() {
-        queue = OperationQueue()
+    private static let queue: OperationQueue = {
+        let queue = OperationQueue()
         queue.name = "Vellum render"
         queue.qualityOfService = .userInitiated
         queue.maxConcurrentOperationCount = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
-    }
+        return queue
+    }()
+    private var pending: [RenderKey: Operation] = [:]
+
+    deinit { pending.values.forEach { $0.cancel() } }
 
     var isIdle: Bool { pending.isEmpty }
 
@@ -37,7 +39,7 @@ final class RenderQueue {
         }
         op.queuePriority = level
         pending[key] = op
-        queue.addOperation(op)
+        Self.queue.addOperation(op)
     }
 
     /// Drops queued jobs that aren't in `wanted` (running ones finish).
