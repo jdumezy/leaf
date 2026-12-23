@@ -28,6 +28,36 @@ final class ProjectRegistry {
 
     var openCount: Int { windows.count }
 
+    /// Open projects, the one used last first.
+    @Observable
+    final class Recency {
+        fileprivate(set) var roots: [URL] = []
+    }
+    let recency = Recency()
+
+    private func use(_ key: String) {
+        guard windows[key] != nil, recency.roots.first?.path != key else { return }
+        recency.roots.removeAll { $0.path == key }
+        recency.roots.insert(URL(fileURLWithPath: key, isDirectory: true), at: 0)
+    }
+
+    /// The model of an open project; unlike `model(for:)` it never opens one.
+    func openModel(for root: URL) -> ProjectModel? {
+        let key = Self.key(root)
+        return windows[key] == nil ? nil : models[key]
+    }
+
+    /// Brings an open project's window forward, from the Dock or another Space too.
+    @discardableResult
+    func show(_ root: URL) -> Bool {
+        guard let window = window(for: root) else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    func becameKey(_ root: URL) { use(Self.key(root)) }
+
     func model(for root: URL) -> ProjectModel {
         let key = Self.key(root)
         if let m = models[key] { return m }
@@ -74,6 +104,11 @@ final class ProjectRegistry {
         let key = Self.key(root)
         if let existing = windows[key], existing !== window { return false }
         windows[key] = window
+        if window.isKeyWindow || recency.roots.isEmpty {
+            use(key)
+        } else if !recency.roots.contains(where: { $0.path == key }) {
+            recency.roots.append(URL(fileURLWithPath: key, isDirectory: true))
+        }
         if let session = restoring.removeValue(forKey: key) {
             // Let SwiftUI finish applying its initial size and cascade first.
             DispatchQueue.main.async { [weak window] in window?.setFrame(from: session.frame) }
@@ -86,6 +121,7 @@ final class ProjectRegistry {
         let key = Self.key(root)
         guard let window, windows[key] === window else { return }
         windows[key] = nil
+        recency.roots.removeAll { $0.path == key }
         models[key]?.saveAll()
         models[key]?.closeProject()
         models[key] = nil
@@ -116,6 +152,7 @@ struct ProjectWindow: View {
                     if found.isKeyWindow { ProjectRegistry.shared.bringForward(model) }
                     keyObserver = NotificationCenter.default.addObserver(
                         forName: NSWindow.didBecomeKeyNotification, object: found, queue: .main) { _ in
+                        ProjectRegistry.shared.becameKey(root)
                         ProjectRegistry.shared.bringForward(model)
                         model.comparison.refresh()
                     }

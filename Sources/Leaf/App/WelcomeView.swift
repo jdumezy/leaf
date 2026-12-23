@@ -14,6 +14,10 @@ struct WelcomeView: View {
     @State private var renamingProject: URL?
     @State private var projectName = ""
     @State private var dropTarget: String?
+    @State private var chosen: URL?
+    @State private var columns = 4
+    @AppStorage("projectsAsList") private var asList = false
+    @FocusState private var searching: Bool
 
     enum SidebarItem: Hashable {
         case all, ungrouped, group(String)
@@ -24,18 +28,21 @@ struct WelcomeView: View {
         return nil
     }
 
-    private var shown: [ProjectLibrary.Project] {
+    private var sections: [GallerySection] {
         let base: [ProjectLibrary.Project]
         switch selection {
         case .group(let name): base = library.projects(in: name)
         case .ungrouped: base = library.projects.filter { library.group(of: $0.url) == nil }
         default: base = library.projects
         }
-        let query = search.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty else { return base }
-        return base.filter {
-            $0.name.localizedCaseInsensitiveContains(query) || ($0.title?.localizedCaseInsensitiveContains(query) ?? false)
-        }
+        return GallerySection.make(base, open: ProjectRegistry.shared.recency.roots, query: search,
+                                   group: { library.group(of: $0) })
+    }
+
+    /// The project Return opens: the one chosen, else the first.
+    private var current: URL? {
+        let shown = sections.flatMap(\.projects)
+        return shown.contains { $0.url == chosen } ? chosen : shown.first?.url
     }
 
     var body: some View {
@@ -81,7 +88,18 @@ struct WelcomeView: View {
                 .navigationTitle(title)
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Search projects")
+        .searchFocused($searching)
+        .onChange(of: search) { chosen = nil }
+        .background(WindowKeys(onKey: handleKey))
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Picker("View", selection: $asList) {
+                    Label("Gallery", systemImage: "square.grid.2x2").tag(false)
+                    Label("List", systemImage: "list.bullet").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .help("Show projects as pages or as a list")
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     ProjectOpener.shared.presentOpenPanel()
@@ -97,7 +115,7 @@ struct WelcomeView: View {
                 .help("Create a project from a template")
             }
         }
-        .frame(minWidth: 760, minHeight: 460)
+        .frame(minWidth: 780, minHeight: 480)
         .sheet(isPresented: $showingNewProject) {
             NewProjectSheet(library: library, group: currentGroup) { url in
                 showingNewProject = false
@@ -155,6 +173,68 @@ struct WelcomeView: View {
             }
             ProjectOpener.shared.libraryRequested = false
             library.refresh()
+            loadPreviews()
+            DispatchQueue.main.async { searching = true }
+        }
+        .onChange(of: library.projects) { loadPreviews() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if (note.object as? NSWindow)?.identifier?.rawValue.hasPrefix("welcome") == true { loadPreviews() }
+        }
+        .onDisappear {
+            ProjectPreviews.shared.trim(keeping: ProjectRegistry.shared.recency.roots.compactMap {
+                ProjectRegistry.shared.openModel(for: $0)?.compiler.buildDirectory
+            })
+        }
+    }
+
+    private func loadPreviews() {
+        for project in library.projects {
+            let root = URL(fileURLWithPath: ProjectRegistry.key(project.url), isDirectory: true)
+            ProjectPreviews.shared.loadPage(for: Compiler.buildDirectory(root: root))
+            // An open project knows its own state.
+            if ProjectRegistry.shared.openModel(for: root) == nil { ProjectPreviews.shared.loadStatus(of: root) }
+        }
+    }
+
+    /// Arrows move, Return opens, Esc clears the search and then closes; typing searches,
+    /// wherever the focus is.
+    private func handleKey(_ event: NSEvent, in window: NSWindow) -> Bool {
+        guard event.modifierFlags.isDisjoint(with: [.command, .control, .option]) else { return false }
+        let editor = window.firstResponder as? NSTextView
+        if editor?.hasMarkedText() == true { return false }   // an input method is composing
+        let inSidebar = window.firstResponder is NSTableView && !(asList && chosen != nil)
+        func move(_ direction: GalleryMove) -> Bool {
+            let sections = sections, shown = sections.flatMap(\.projects)
+            guard !shown.isEmpty, !inSidebar else { return false }
+            let index = shown.firstIndex { $0.url == current } ?? 0
+            chosen = shown[direction.from(index, sections: sections.map(\.projects.count), columns: asList ? 1 : columns)].url
+            return true
+        }
+        switch event.keyCode {
+        case 126: return move(.up)
+        case 125: return move(.down)
+        case 123: return !asList && move(.left)
+        case 124: return !asList && move(.right)
+        case 36, 76:
+            guard let current else { return false }
+            ProjectOpener.shared.open(current)
+            return true
+        case 53:
+            if !search.isEmpty {
+                search = ""
+            } else if ProjectRegistry.shared.openCount > 0 {
+                dismissWindow(id: "welcome")
+            }
+            return true
+        case 51 where editor == nil && !search.isEmpty:
+            search.removeLast()
+            return true
+        default:
+            guard editor == nil, let text = event.characters, let first = text.unicodeScalars.first,
+                  !CharacterSet.controlCharacters.contains(first), !(0xF700...0xF8FF).contains(first.value),
+                  !(search.isEmpty && text == " ") else { return false }
+            search += text
+            return true
         }
     }
 
@@ -167,7 +247,8 @@ struct WelcomeView: View {
     }
 
     @ViewBuilder private var projectList: some View {
-        if shown.isEmpty {
+        let sections = sections
+        if sections.isEmpty {
             ContentUnavailableView {
                 Label(search.isEmpty ? "No Projects" : "No Matches", systemImage: "doc.text")
             } description: {
@@ -183,70 +264,26 @@ struct WelcomeView: View {
                 }
             }
         } else {
-            List(shown) { project in
-                ProjectRow(project: project, group: library.group(of: project.url))
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { ProjectOpener.shared.open(project.url) }
-                    .draggable(project.url)
-                    .contextMenu {
-                        Button("Open") { ProjectOpener.shared.open(project.url) }
-                        Button("Rename…") { projectName = project.name; renamingProject = project.url }
-                        Menu("Move to Group") {
-                            Button("None") { library.move(project.url, to: nil) }
-                            if !library.groups.isEmpty { Divider() }
-                            ForEach(library.groups, id: \.self) { group in
-                                Button(group) { library.move(project.url, to: group) }
-                            }
-                        }
-                        Divider()
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([project.url]) }
-                        Button("Remove from Leaf") { library.forget(project.url) }
-                        Button("Move to Trash…", role: .destructive) { trashTarget = project.url }
-                    }
-            }
-            .listStyle(.inset)
+            ProjectGallery(sections: sections, asList: asList, selected: current, columns: $columns,
+                           group: { library.group(of: $0) }, onSelect: { chosen = $0 },
+                           onOpen: { ProjectOpener.shared.open($0) }, menu: { menu(for: $0) })
         }
     }
-}
 
-private struct ProjectRow: View {
-    let project: ProjectLibrary.Project
-    let group: String?
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "doc.text.fill")
-                .foregroundStyle(.tint)
-                .font(.title3)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(project.name).fontWeight(.medium)
-                if let title = project.title {
-                    Text(title)
-                        .font(.callout)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                // A renamed project shows its folder too, so it can still be found on disk.
-                Text((project.customName == nil ? project.url.deletingLastPathComponent() : project.url).path.abbreviatingHome)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+    @ViewBuilder private func menu(for project: ProjectLibrary.Project) -> some View {
+        Button("Open") { ProjectOpener.shared.open(project.url) }
+        Button("Rename…") { projectName = project.name; renamingProject = project.url }
+        Menu("Move to Group") {
+            Button("None") { library.move(project.url, to: nil) }
+            if !library.groups.isEmpty { Divider() }
+            ForEach(library.groups, id: \.self) { group in
+                Button(group) { library.move(project.url, to: group) }
             }
-            Spacer()
-            if let group {
-                Text(group)
-                    .font(.caption)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(.quaternary, in: Capsule())
-            }
-            Text(project.modified == .distantPast ? "" : project.modified.formatted(.relative(presentation: .named)))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 96, alignment: .trailing)
         }
-        .padding(.vertical, 3)
+        Divider()
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([project.url]) }
+        Button("Remove from Leaf") { library.forget(project.url) }
+        Button("Move to Trash…", role: .destructive) { trashTarget = project.url }
     }
 }
 

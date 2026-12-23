@@ -63,7 +63,7 @@ struct LeafApp: App {
         Window("Projects", id: "welcome") {
             WelcomeView()
         }
-        .defaultSize(width: 860, height: 540)
+        .defaultSize(width: 1000, height: 680)
         .windowToolbarStyle(.unified)
         .restorationBehavior(.disabled)
         .defaultLaunchBehavior(firstProject == nil ? .presented : .suppressed)
@@ -101,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Leaf has its own file tabs; macOS window tabs would only add menu clutter.
         NSWindow.allowsAutomaticWindowTabbing = false
+        ProjectSwitcher.shared.install()
         // A directory passed on the command line (`Leaf /path/to/project`).
         // (`-key value` pairs are user-defaults overrides, not projects.)
         var args: [String] = []
@@ -169,9 +170,7 @@ final class ProjectOpener {
         guard let openWindow else { pending.append(root); return }
         RecentProjects.add(root)
         ProjectLibrary.shared.remember(root)
-        if let existing = ProjectRegistry.shared.window(for: root) {
-            existing.makeKeyAndOrderFront(nil)
-        } else {
+        if !ProjectRegistry.shared.show(root) {
             openWindow(value: URL(fileURLWithPath: ProjectRegistry.key(root), isDirectory: true))
         }
         closeWelcome()

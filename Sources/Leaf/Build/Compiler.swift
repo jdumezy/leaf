@@ -115,11 +115,15 @@ final class Compiler {
 
     init(root: URL, secondary: URL? = nil) {
         self.root = root
+        buildDirectory = Self.buildDirectory(root: root, secondary: secondary)
+    }
+
+    static func buildDirectory(root: URL, secondary: URL? = nil) -> URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let project = "\(root.lastPathComponent)-\(stableHash(root.path))"
         // Siblings, so cleaning the default build cannot erase another document.
         let suffix = secondary.map { "-" + stableHash($0.standardizedFileURL.path) } ?? ""
-        buildDirectory = caches.appendingPathComponent("Leaf/builds/\(project)\(suffix)", isDirectory: true)
+        return caches.appendingPathComponent("Leaf/builds/\(project)\(suffix)", isDirectory: true)
     }
 
     struct EngineChoice: Equatable {

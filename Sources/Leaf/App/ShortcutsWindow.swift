@@ -8,6 +8,8 @@ struct ShortcutsView: View {
     static let sections: [Section] = [
         Section(title: "Project", items: [
             Item(keys: "⌘O", action: "Open project"),
+            Item(keys: "⇧⌘O", action: "Show projects"),
+            Item(keys: "⌃Tab", action: "Switch between open projects"),
             Item(keys: "⌘P", action: "Open quickly (a file by name)"),
             Item(keys: "⇧⌘F", action: "Find in project"),
             Item(keys: "⇧⌘E", action: "Export for submission"),
