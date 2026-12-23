@@ -122,6 +122,39 @@ final class ViewTests: XCTestCase {
         XCTAssertEqual(view.shownKey(0)?.pixelWidth, Int((view.pageFrames[0].width * 2).rounded()))
     }
 
+    /// PDF-only layout on a Retina display: a handful of page images exceeds the cache budget.
+    /// Every page on screen must still end up sharp, and rendering must come to rest.
+    func testWidePanesStaySharpWithinTheCacheBudget() throws {
+        let view = makeView()
+        loadSync(view, Fixtures.makePDF(pages: (0..<45).map { [("Page \($0)", CGPoint(x: 72, y: 700))] }))
+        waitSharp(view, pages: [0])
+        func check(_ context: String) {
+            let shown = view.columns.pages(in: view.visibleArea)
+            func sharp() -> Bool {
+                !view.isSettling && shown.allSatisfy { view.shownKey($0) == view.fullKeys($0, visible: nil)[0] }
+            }
+            spin(timeout: 5) { sharp() && view.isRenderingIdle }
+            XCTAssertTrue(sharp(), "\(context): blurry page in \(shown)")
+            XCTAssertTrue(view.isRenderingIdle, "\(context): still rendering")
+            XCTAssertLessThanOrEqual(view.cache.bytes, view.cache.budget, context)
+        }
+        func resize(_ width: CGFloat) {
+            view.sizeOverride = CGSize(width: width, height: 1000)
+            view.sizeChanged()
+        }
+        resize(1650)
+        check("wide")
+        for page in [1, 2, 3, 4, 5, 6, 44, 20, 0] {
+            view.scroll(to: CGPoint(x: 0, y: view.pageFrames[page].minY))
+            view.updateRenders()
+            check("page \(page)")
+        }
+        resize(800)
+        check("split")
+        resize(1650)
+        check("wide again")
+    }
+
     func testDarkToggleSwapsCompleteImages() throws {
         let (view, _) = try loaded(Fixtures.article)
         waitSharp(view, pages: [0, 1])

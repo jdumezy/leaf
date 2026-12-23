@@ -10,6 +10,12 @@ public struct RenderKey: Hashable, Sendable {
     /// Tile rect in pixels of the full-size image (top-left origin); nil for the whole page.
     public var tile: CGRect?
 
+    /// Memory its image takes (rows are aligned to 64 bytes).
+    var bytes: Int {
+        let width = tile.map { Int($0.width) } ?? pixelWidth, height = tile.map { Int($0.height) } ?? pixelHeight
+        return ((width * 4 + 63) & ~63) * height
+    }
+
     public func hash(into h: inout Hasher) {
         h.combine(content); h.combine(pixelWidth); h.combine(pixelHeight); h.combine(dark)
         if let tile { h.combine(tile.minX); h.combine(tile.minY); h.combine(tile.width); h.combine(tile.height) }
@@ -42,8 +48,8 @@ public final class RenderCache {
         evict()
     }
 
-    /// Keys pinned by the caller (on screen) are evicted last.
-    public var pinned: Set<RenderKey> = []
+    /// Keys the caller shows or is waiting for: never evicted, even over budget.
+    public var pinned: Set<RenderKey> = [] { didSet { evict() } }
 
     private func evict() {
         guard bytes > budget else { return }

@@ -21,6 +21,7 @@ extension VellumView {
         let near = max(0, shown.lowerBound - Self.neighbours)..<min(pages.count, shown.upperBound + Self.neighbours)
         let thumbs = max(0, shown.lowerBound - 30)..<min(pages.count, shown.upperBound + 30)
         let settling = isSettling
+        let plan = renderPlan(visible: visible, shown: shown, near: near, thumbs: thumbs)
         var wanted = Set<RenderKey>()
         var pinned = Set<RenderKey>()
 
@@ -31,19 +32,10 @@ extension VellumView {
             let layer = pageLayers[i]
             let content = page.key
             let thumb = thumbnailKey(i)
-            var desired: [RenderKey]
-            var priority = 3
-            if near.contains(i) {
-                priority = shown.contains(i) ? 0 : 1
-                desired = fullKeys(i, visible: shown.contains(i) ? visible : nil)
-                if settling, layer.shows(content: content, dark: dark) {
-                    // Keep what is shown (scaled) until the zoom settles.
-                    desired = []
-                }
-            } else if thumbs.contains(i) {
-                priority = 2
-                desired = [thumb]
-            } else {
+            var desired = plan[i] ?? []
+            let priority = shown.contains(i) ? 0 : near.contains(i) ? 1 : thumbs.contains(i) ? 2 : 3
+            if settling, near.contains(i), layer.shows(content: content, dark: dark) {
+                // Keep what is shown (scaled) until the zoom settles.
                 desired = []
             }
             // Pages with nothing yet (or a different content) get the quick image too.
@@ -51,24 +43,61 @@ extension VellumView {
             if needsQuick, !desired.contains(thumb) {
                 request(thumb, page: page, priority: max(0, priority))
                 wanted.insert(thumb)
+                pinned.insert(thumb)
             }
             for key in desired where !cache.contains(key) {
                 request(key, page: page, priority: priority)
                 wanted.insert(key)
             }
             present(i, desired: desired, thumb: thumb)
+            if desired.isEmpty, !near.contains(i), let s = layer.shown, s != thumb {
+                // Far from the screen with no small image to show instead: free the large one.
+                layer.reset()
+            }
+            pinned.formUnion(desired)
             if let s = layer.shown {
                 if s.content == content { layer.shownPage = page }
                 if shown.contains(i), let onDisplay, let displayed = layer.shownPage, displayed.source.beginCheck() {
                     onDisplay(displayed.source, displayed.sourceIndex)
                 }
-                pinned.insert(s)
+                if near.contains(i) { pinned.insert(s) }
             }
-            pinned.formUnion(layer.tileKeys)
+            if near.contains(i) { pinned.formUnion(layer.tileKeys) }
         }
         CATransaction.commit()
         cache.pinned = pinned
         renderQueue.cancel(except: wanted)
+    }
+
+    /// The images each page should end up with. Pages on screen always get theirs at full size;
+    /// then, nearest first, neighbours at full size and the others small, while they fit in the
+    /// cache together. Asking for more would evict one wanted image to make room for the next.
+    private func renderPlan(visible: CGRect, shown: Range<Int>, near: Range<Int>, thumbs: Range<Int>) -> [Int: [RenderKey]] {
+        var plan: [Int: [RenderKey]] = [:]
+        var room = cache.budget
+        for i in shown {
+            let keys = fullKeys(i, visible: visible)
+            plan[i] = keys
+            room -= keys.reduce(0) { $0 + $1.bytes }
+        }
+        func add(_ i: Int, _ keys: [RenderKey]) -> Bool {
+            let bytes = keys.reduce(0) { $0 + $1.bytes }
+            guard bytes <= room else { return false }
+            plan[i] = keys
+            room -= bytes
+            return true
+        }
+        let others = thumbs.filter { !shown.contains($0) }
+            .map { (page: $0, distance: $0 < shown.lowerBound ? shown.lowerBound - $0 : $0 - shown.upperBound + 1) }
+            .sorted { ($0.distance, $1.page) < ($1.distance, $0.page) }   // the page below before the one above
+        // Small images first: they are cheap, and a page scrolled to quickly is never blank.
+        for (i, _) in others where !add(i, [thumbnailKey(i)]) { break }
+        for (i, _) in others where near.contains(i) {
+            let small = plan[i]
+            room += small?.reduce(0) { $0 + $1.bytes } ?? 0
+            if !add(i, fullKeys(i, visible: nil)), let small { _ = add(i, small) }
+        }
+        return plan
     }
 
     private func request(_ key: RenderKey, page: DisplayPage, priority: Int) {
